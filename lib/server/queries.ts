@@ -22,7 +22,7 @@ import type {
   TableDTO,
 } from "@/lib/domain/types";
 import { price, type RateSnapshot } from "@/lib/pricing";
-import { businessWindow, currentBusinessDate, formatYMD, type LocalYMD } from "@/lib/domain/business-day";
+import { businessWindow, currentBusinessDate, formatYMD, ymdFromText, type LocalYMD } from "@/lib/domain/business-day";
 import { hasMoved, totalsOf } from "@/lib/domain/day-close";
 import type postgres from "postgres";
 import { db, type Db } from "./db";
@@ -31,6 +31,7 @@ import { notFound, badRequest } from "./errors";
 import { NO_REFUND_FACTS, loadRefundFacts } from "./payment-ref";
 import { listRefunds, outstandingRefunds, summaryRefunds } from "./refunds";
 import { heldStock } from "./stock";
+import { floorDrawer } from "./drawer";
 import {
   COUNTER_LABEL,
   DISCARD_REASON,
@@ -306,7 +307,7 @@ async function loadSessions(q: Db, where: postgres.Fragment): Promise<SessionDTO
 
 export async function getFloor(): Promise<FloorDTO> {
   const q = db();
-  const [tables, sessions, [unpaid], { settings, rateCards }, products, discounts, held] = await Promise.all([
+  const [tables, sessions, [unpaid], { settings, rateCards }, products, discounts, held, drawer] = await Promise.all([
     q<{ id: string; name: string; sort_order: number; active: boolean }[]>`
       select id, name, sort_order, active from public.tables
       where active or id in (select current_table_id from public.sessions where current_table_id is not null)
@@ -335,6 +336,8 @@ export async function getFloor(): Promise<FloorDTO> {
     // What sits on bills Square's stock hasn't been told about yet, so the count staff see is
     // what is really left to sell.
     heldStock(q),
+    // Whether the float has been counted today: the floor asks for it until it has.
+    floorDrawer(q),
   ]);
   return {
     serverTime: new Date().toISOString(),
@@ -347,6 +350,7 @@ export async function getFloor(): Promise<FloorDTO> {
     posCashAvailable: posCashConfig() !== null,
     products: products.map((p) => productDTO(p, held.get(p.id) ?? 0)),
     discounts: discounts.map(discountDTO),
+    drawer,
   };
 }
 
@@ -484,17 +488,10 @@ export async function getSessionDetail(id: string): Promise<SessionDetailDTO> {
 // Daily summary (app data only — no Square calls)
 // ---------------------------------------------------------------------------
 
-const DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
-
 /** "2026-11-23" → its parts. 400 unless it is a real calendar date. */
 export function parseYMD(text: string, what = "date"): LocalYMD {
-  const m = DATE_RE.exec(text);
-  const ymd = m ? { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) } : null;
-  // Date.UTC rolls 31 February over into March; a date that doesn't survive the round trip isn't one.
-  const back = ymd ? new Date(Date.UTC(ymd.y, ymd.m - 1, ymd.d)) : null;
-  if (!ymd || !back || back.getUTCFullYear() !== ymd.y || back.getUTCMonth() !== ymd.m - 1 || back.getUTCDate() !== ymd.d) {
-    throw badRequest(`${what} must be YYYY-MM-DD`);
-  }
+  const ymd = ymdFromText(text);
+  if (!ymd) throw badRequest(`${what} must be YYYY-MM-DD`);
   return ymd;
 }
 

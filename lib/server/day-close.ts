@@ -5,6 +5,7 @@ import type { DayCloseDTO, DayCloseStateDTO, DayCloseTotals, SummaryDTO } from "
 import { audit } from "./audit";
 import type { Actor, Manager } from "./auth";
 import { db, withTx, type Db } from "./db";
+import { DEFAULT_FLOAT_CENTS, lastFloatCents, loadMovements, loadOpens, sumMovements } from "./drawer";
 import { AppError, badRequest } from "./errors";
 import { billLabelSql, getSummary, parseYMD } from "./queries";
 import { getSettings } from "./repo";
@@ -16,10 +17,12 @@ import { getSettings } from "./repo";
  * expected, and the day's figures as they stood. Bills can still be taken afterwards (a late
  * sale, an unpaid bill settled the next morning); the screen then says the day has moved since it
  * was closed, and a manager can close it again. Rows are append-only (see the migration).
+ *
+ * The drawer (drawer.ts) feeds it: the float counted when the day opened, which the close then has
+ * to use, and cash paid in and out, which moves what the drawer should hold.
  */
 
-/** The float the form starts with when no day has been closed yet (the venue's Square float). */
-export const DEFAULT_FLOAT_CENTS = 20_000;
+export { DEFAULT_FLOAT_CENTS };
 const FLOAT_MAX_CENTS = 10_000_000;
 const COUNT_MAX_CENTS = 100_000_000;
 /** Australian notes and coins, in cents. */
@@ -37,6 +40,10 @@ interface CloseRow {
   approved_by_name: string | null;
   device_label: string | null;
   float_cents: number;
+  float_counted_at: Date | null;
+  float_counted_by_name: string | null;
+  paid_in_cents: number;
+  paid_out_cents: number;
   counted_cash_cents: number;
   expected_cash_cents: number;
   variance_cents: number;
@@ -55,6 +62,12 @@ const closeDTO = (r: CloseRow): DayCloseDTO => ({
   approvedByName: r.approved_by_name,
   deviceLabel: r.device_label,
   floatCents: r.float_cents,
+  floatCounted:
+    r.float_counted_at && r.float_counted_by_name !== null
+      ? { at: r.float_counted_at.toISOString(), byName: r.float_counted_by_name }
+      : null,
+  paidInCents: r.paid_in_cents,
+  paidOutCents: r.paid_out_cents,
   countedCashCents: r.counted_cash_cents,
   expectedCashCents: r.expected_cash_cents,
   varianceCents: r.variance_cents,
@@ -68,11 +81,14 @@ const closeDTO = (r: CloseRow): DayCloseDTO => ({
 async function loadCloses(q: Db, opts: { date?: string; limit: number }): Promise<DayCloseDTO[]> {
   const rows = await q<CloseRow[]>`
     select c.id, c.business_date::text as business_date, c.seq, c.closed_at, cb.name as closed_by_name,
-           ab.name as approved_by_name, c.device_label, c.float_cents, c.counted_cash_cents,
-           c.expected_cash_cents, c.variance_cents, c.cash_counts, c.note, c.reason, c.totals
+           ab.name as approved_by_name, c.device_label, c.float_cents,
+           o.opened_at as float_counted_at, ob.name as float_counted_by_name, c.paid_in_cents, c.paid_out_cents,
+           c.counted_cash_cents, c.expected_cash_cents, c.variance_cents, c.cash_counts, c.note, c.reason, c.totals
     from public.day_closes c
     join public.staff cb on cb.id = c.closed_by
     left join public.staff ab on ab.id = c.approved_by
+    left join public.day_opens o on o.id = c.day_open_id
+    left join public.staff ob on ob.id = o.opened_by
     where ${opts.date ? q`c.business_date = ${opts.date}::date` : q`true`}
     order by c.business_date desc, c.seq desc
     limit ${opts.limit}`;
@@ -125,10 +141,12 @@ export async function getDayCloseState(dateParam: string | null): Promise<DayClo
   const [y, m, d] = summary.businessDate.split("-").map(Number);
   const dayBefore = (n: number) => new Date(Date.UTC(y, m - 1, d - n)).toISOString().slice(0, 10);
 
-  const [closes, [last], running, [yesterday]] = await Promise.all([
+  const [closes, lastFloat, opens, movements, running, [yesterday]] = await Promise.all([
     loadCloses(q, { date: summary.businessDate, limit: 20 }),
-    q<{ float_cents: number }[]>`
-      select float_cents from public.day_closes order by business_date desc, seq desc limit 1`,
+    lastFloatCents(q),
+    loadOpens(q, summary.businessDate),
+    // Paid in and out count on the business day they were made in, like the sales.
+    loadMovements(q, new Date(summary.from), new Date(summary.to)),
     // Only the day running now can have tables still going. An earlier day's tables are long stopped.
     isCurrent
       ? q<{ id: string; label: string; customer_name: string | null }[]>`
@@ -152,6 +170,10 @@ export async function getDayCloseState(dateParam: string | null): Promise<DayClo
   const [cy, cm, cd] = current.split("-").map(Number);
   const yesterdayOfNow = new Date(Date.UTC(cy, cm - 1, cd - 1)).toISOString().slice(0, 10);
 
+  const opening = opens[0] ?? null;
+  const { paidInCents, paidOutCents } = sumMovements(movements);
+  const latest = closes[0] ?? null;
+
   return {
     businessDate: summary.businessDate,
     isCurrent,
@@ -159,14 +181,29 @@ export async function getDayCloseState(dateParam: string | null): Promise<DayClo
     from: summary.from,
     to: summary.to,
     totals,
-    // Closing a day again starts from what was entered for it last time.
-    suggestedFloatCents: closes[0]?.floatCents ?? last?.float_cents ?? DEFAULT_FLOAT_CENTS,
-    cashMovementCents: totals.cashCents - totals.refundCashCents,
+    // The day's own count when it was opened (the close must use it); closing a day again starts
+    // from what was entered for it last time.
+    suggestedFloatCents: opening?.floatCents ?? latest?.floatCents ?? lastFloat,
+    cashMovementCents: totals.cashCents - totals.refundCashCents + paidInCents - paidOutCents,
+    opening,
+    opens,
+    openNeedsManager: opening !== null,
+    canOpen: opening !== null || isCurrent,
+    movements,
+    paidInCents,
+    paidOutCents,
     running: running.map((r) => ({ sessionId: r.id, label: r.label, customerName: r.customer_name })),
     warnings: warningsOf(summary, isCurrent, yesterday?.unclosed === true),
     closes,
     needsManager: closes.length > 0 || summary.businessDate < yesterdayOfNow,
-    changedSinceClose: closes[0] ? hasMoved(closes[0].totals, totals) : false,
+    // A paid out, a voided entry or a recounted float moves what the drawer should hold as surely
+    // as a sale does.
+    changedSinceClose: latest
+      ? hasMoved(latest.totals, totals) ||
+        latest.paidInCents !== paidInCents ||
+        latest.paidOutCents !== paidOutCents ||
+        (opening !== null && opening.floatCents !== latest.floatCents)
+      : false,
   };
 }
 
@@ -247,9 +284,16 @@ export async function closeDay(actor: Actor, manager: Manager | null, input: Clo
     already.floatCents === input.floatCents &&
     already.countedCashCents === input.countedCashCents &&
     (already.note ?? null) === note &&
+    already.paidInCents === state.paidInCents &&
+    already.paidOutCents === state.paidOutCents &&
     !hasMoved(already.totals, state.totals)
   ) {
     return { close: already };
+  }
+  // A day that was opened is closed against the float counted then. If it was recounted while
+  // this screen was open, the expected cash moved with it.
+  if (state.opening && input.floatCents !== state.opening.floatCents) {
+    throw new AppError(409, "float_changed", "The float was recounted. Check the figures and close again.");
   }
   // Takings alone would miss a cash bill reopened and paid again by card: the takings are the
   // same, the cash that should be in the drawer is not.
@@ -277,11 +321,12 @@ export async function closeDay(actor: Actor, manager: Manager | null, input: Clo
   const id = await withTx(async (tx) => {
     const [row] = await tx<{ id: string }[]>`
       insert into public.day_closes
-        (business_date, seq, closed_by, approved_by, device_label, float_cents, counted_cash_cents,
-         expected_cash_cents, variance_cents, cash_counts, note, reason, totals)
+        (business_date, seq, closed_by, approved_by, device_label, float_cents, day_open_id, paid_in_cents,
+         paid_out_cents, counted_cash_cents, expected_cash_cents, variance_cents, cash_counts, note, reason, totals)
       values (
         ${state.businessDate}::date, ${seq}, ${actor.staffId}, ${manager?.id ?? null}, ${actor.deviceLabel},
-        ${input.floatCents}, ${input.countedCashCents}, ${expected}, ${variance},
+        ${input.floatCents}, ${state.opening?.id ?? null}, ${state.paidInCents}, ${state.paidOutCents},
+        ${input.countedCashCents}, ${expected}, ${variance},
         ${counts ? JSON.stringify(counts) : null}::text::jsonb, ${note}, ${state.needsManager ? reason : null},
         ${JSON.stringify(state.totals)}::text::jsonb
       )
@@ -297,6 +342,8 @@ export async function closeDay(actor: Actor, manager: Manager | null, input: Clo
       after: {
         seq,
         float_cents: input.floatCents,
+        paid_in_cents: state.paidInCents,
+        paid_out_cents: state.paidOutCents,
         counted_cash_cents: input.countedCashCents,
         expected_cash_cents: expected,
         variance_cents: variance,

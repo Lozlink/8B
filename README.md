@@ -26,6 +26,7 @@ lib/site/          Which host serves what (routing.ts) and the public site's fac
 supabase/          Migrations, local seed, CLI config
 docs/BRIEF.md      Owner's brief
 docs/SQUARE.md     Square behaviour, VERIFY answers, sandbox device IDs
+docs/MUSIC.md      Music: YouTube played from an iPad to the Sonos, queued from the Music screen
 ```
 
 ## Local development
@@ -103,6 +104,7 @@ The public site's facts and wording are in `lib/site/content.ts`. Opening hours,
 Only `DATABASE_URL`, `SESSION_SECRET` and `DEVICE_ENROL_CODE` are needed for the app to run:
 - Without the `SQUARE_*` Terminal settings, Charge card and pairing say "not set up", and staff use Square POS plus Mark paid.
 - Without the webhook settings, the webhook answers 503 so Square retries later. In the meantime the app still picks up card payments by asking Square itself.
+- Without `YOUTUBE_API_KEY`, the Music screen has no search and staff paste YouTube links instead (see `docs/MUSIC.md`).
 
 ### Square
 
@@ -156,7 +158,10 @@ Home-screen apps keep cookies separate from Safari. An iPad enrolled in Safari m
 
 - **Names and notes.** Any open bill can carry a customer's name and a note (tap the name on a table card, or open the bill). The name follows the bill when it moves tables, onto the Unpaid list and the summary, and leads the note Square shows against the sale. A share of a split bill can be named too.
 - **Costs.** Admin → Items holds what each product costs, ex GST. Costs stay in the app: Square is never told. The cost is copied onto each bill line when the item is sold, so changing a cost later doesn't change the profit on past sales. Sales made before a cost was entered use the product's cost now. Admin → Profit reports sales ex GST, cost, profit and margin for any dates. Costs and profit are only ever sent to a manager's screen.
-- **End of day.** Summary → End of day. Refuses while a table is running. Staff enter the float and count the drawer; the app compares it with float + cash taken − cash refunded and records the difference, with the day's figures as they stood. A close is never changed. If the day moves afterwards (a late sale), the screen says so and a manager can close it again with a reason. Closing locks nothing: bills can still be taken.
+- **The drawer.** The app keeps the cash drawer, not Square: Square's API can read drawer shifts but can't start one, set a float or record a paid in/out, and cash sales recorded through the API sit in no Square drawer shift anyway. Turn **Cash Management off** in Square POS so it stops asking for a starting float.
+  - **Float.** Until it's counted, the floor asks for the float (starting from the last one counted, else $200). Any staff member makes the day's first count. A recount needs a manager PIN and a reason, because lowering the float after the fact would hide a short drawer. A day that is over and was never opened has its float typed at close, as before.
+  - **Paid in / paid out.** End of day → Cash drawer. Any staff member, with a reason. A mistake is voided by a manager (PIN and reason) and stays on record, struck through.
+- **End of day.** Summary → End of day. Refuses while a table is running. Staff count the drawer; the app compares it with float + cash taken − cash refunded + paid in − paid out and records the difference, with the day's figures as they stood. A day that was opened is closed against the float counted then. A close is never changed. If the day moves afterwards (a late sale, a paid out, a recounted float), the screen says so and a manager can close it again with a reason. Closing locks nothing: bills can still be taken.
 
 ## Security and record-keeping
 

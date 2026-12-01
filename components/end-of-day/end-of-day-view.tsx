@@ -8,6 +8,7 @@ import { CashCountForm, useCloseForm } from "@/components/end-of-day/close-form"
 import { CloseHistory } from "@/components/end-of-day/close-history";
 import { CloseReport, closeByline } from "@/components/end-of-day/close-report";
 import { DayFigures, MUTED } from "@/components/end-of-day/day-figures";
+import { DrawerPanel } from "@/components/end-of-day/drawer-panel";
 import { useToast } from "@/components/toast";
 import { Button, Field, Notice, Spinner, inputClass } from "@/components/ui";
 import { ApiError, api } from "@/lib/client/api";
@@ -168,7 +169,7 @@ function DayPanel({
   onClosed: () => Promise<void>;
 }) {
   const toast = useToast();
-  const form = useCloseForm(state.suggestedFloatCents);
+  const form = useCloseForm(state.suggestedFloatCents, state.opening?.floatCents ?? null);
   const { run, pending } = useAction();
   const [notice, setNotice] = useState<PanelNotice | null>(null);
   // Closing a closed day again: the form shows up, then the manager dialog.
@@ -197,6 +198,14 @@ function DayPanel({
       setNotice({
         tone: "warn",
         text: "The day's figures moved while you were counting. Check them again, then close. What you typed is kept.",
+      });
+      return true;
+    }
+    if (e.code === "float_changed") {
+      void reload();
+      setNotice({
+        tone: "warn",
+        text: "The float was recounted while you were counting. Check the figures again, then close. What you typed is kept.",
       });
       return true;
     }
@@ -319,6 +328,8 @@ function DayPanel({
         </section>
       )}
 
+      <DrawerPanel state={state} tz={tz} reload={reload} />
+
       {showForm ? (
         <section aria-label={closed ? "Close again" : "Close day"} className="flex flex-col gap-3 print:hidden">
           <h2 className="text-xl font-semibold">{closed ? "Close again" : "Count the cash"}</h2>
@@ -333,6 +344,8 @@ function DayPanel({
           <CashCountForm
             form={form}
             cashMovementCents={state.cashMovementCents}
+            opening={state.opening}
+            tz={tz}
             tablesRunning={tablesRunning}
             submitLabel={closed ? "Close again" : needsManager ? "Close this day" : "Close day"}
             pending={pending}

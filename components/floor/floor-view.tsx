@@ -4,8 +4,9 @@ import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { DetailsDialog } from "@/components/bill-details";
 import { ChargeSheet } from "@/components/charge-sheet";
+import { CountFloatDialog } from "@/components/drawer/count-float-dialog";
 import { SessionDetailSheet } from "@/components/session-detail-sheet";
-import { Button, Sheet, Spinner } from "@/components/ui";
+import { Button, Notice, Sheet, Spinner } from "@/components/ui";
 import { useToast } from "@/components/toast";
 import { api } from "@/lib/client/api";
 import { detailsOf } from "@/lib/client/bill-details";
@@ -29,10 +30,11 @@ type Overlay =
   | { kind: "stop"; session: SessionDTO }
   /** The session as it was when the dialog opened: the fields are filled from it once. */
   | { kind: "details"; session: SessionDTO }
+  | { kind: "float" }
   | null;
 
 export function FloorView() {
-  const { floor, offline } = useFloor();
+  const { floor, offline, refetch } = useFloor();
   const router = useRouter();
   const nowMs = useServerNow();
   const toast = useToast();
@@ -131,6 +133,19 @@ export function FloorView() {
 
   return (
     <>
+      {floor.drawer.opened ? null : (
+        <div className="mb-4">
+          <Notice tone="warn">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="min-w-0 flex-1 basis-56 font-semibold">Count the float before the first cash sale.</p>
+              <Button disabled={offline} onClick={() => setOverlay({ kind: "float" })}>
+                Count float
+              </Button>
+            </div>
+          </Notice>
+        </div>
+      )}
+
       {/* Up here, well away from the Start buttons at the foot of each card. */}
       <div className="mb-4 flex justify-end">
         <Button disabled={busy(COUNTER_KEY)} onClick={() => void startCounterSale()}>
@@ -156,6 +171,15 @@ export function FloorView() {
           ))}
         </ul>
       )}
+
+      {overlay?.kind === "float" ? (
+        <CountFloatDialog
+          mode="first"
+          startCents={floor.drawer.suggestedFloatCents}
+          onClose={() => setOverlay(null)}
+          onDone={refetch}
+        />
+      ) : null}
 
       {overlay?.kind === "detail" ? (
         <SessionDetailSheet

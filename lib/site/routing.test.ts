@@ -35,6 +35,7 @@ describe("the public host, for a visitor", () => {
   });
   it("sends old links to the app over to the app host, query and all", () => {
     expect(at(SITE, "/login")).toEqual({ kind: "redirect", to: `${APP_ORIGIN}/login`, permanent: false });
+    expect(at(SITE, "/music")).toEqual({ kind: "redirect", to: `${APP_ORIGIN}/music`, permanent: false });
     expect(at(SITE, "/summary", { search: "?date=2026-11-22" })).toEqual({
       kind: "redirect",
       to: `${APP_ORIGIN}/summary?date=2026-11-22`,
@@ -75,6 +76,9 @@ describe("the app host", () => {
   });
   it("lets a signed-in device through", () => {
     expect(at(APP, "/end-of-day", { hasDevice: true, hasSession: true })).toEqual(next);
+  });
+  it("sends the Music screen to log in like every other staff screen", () => {
+    expect(at(APP, "/music", { hasDevice: true })).toEqual({ kind: "redirect", to: "/login", permanent: false });
   });
   it("answers robots.txt itself (keep out) instead of redirecting a crawler to enrol", () => {
     expect(at(APP, "/robots.txt")).toEqual(next);

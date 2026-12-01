@@ -10,7 +10,7 @@ const totals: DayCloseTotals = {
 };
 const close = (over: Partial<DayCloseDTO> = {}): DayCloseDTO => ({
   id: "c1", businessDate: "2026-11-23", seq: 1, closedAt: "2026-11-23T13:02:00.000Z", closedByName: "Sam", approvedByName: null,
-  deviceLabel: "Counter", floatCents: 20000, countedCashCents: 29550, expectedCashCents: 30000, varianceCents: -450,
+  deviceLabel: "Counter", floatCents: 20000, floatCounted: null, paidInCents: 1500, paidOutCents: 4000, countedCashCents: 29550, expectedCashCents: 30000, varianceCents: -450,
   cashCounts: { "5000": 4, "2000": 4, "1000": 1, "500": 1, "50": 1 }, note: null, reason: null, totals, ...over,
 });
 const TZ = "Australia/Sydney";
@@ -20,9 +20,14 @@ describe("closeReportContent", () => {
     const r = closeReportContent(close(), TZ, "End of day, Mon 23 Nov");
     expect(r.lead[0]).toMatch(/^Closed .* by Sam on Counter$/);
     const cash = r.sections.find((s) => s.title === "Cash drawer");
-    expect(cash?.rows.map((x) => x.value)).toEqual(["$200.00", "$300.00", "$295.50", "$4.50 short"]);
+    expect(cash?.rows.map((x) => x.value)).toEqual(["$200.00", "$15.00", "$40.00", "$300.00", "$295.50", "$4.50 short"]);
+    expect(cash?.rows[0]?.detail).toBe("Typed at close");
     expect(r.sections.find((s) => s.title === "Counted by note and coin")?.rows).toHaveLength(5);
     expect(r.sections.find((s) => s.title === "Paid")?.rows.at(-1)).toMatchObject({ label: "Takings", value: "$387.50", strong: true });
+  });
+  it("says when the float was counted and by whom", () => {
+    const r = closeReportContent(close({ floatCounted: { at: "2026-11-22T21:55:00.000Z", byName: "Sam" } }), TZ, "x");
+    expect(r.sections.find((s) => s.title === "Cash drawer")?.rows[0]?.detail).toMatch(/^Counted when the day opened, .* by Sam$/);
   });
   it("a total typed in has no note-and-coin list", () => {
     const r = closeReportContent(close({ cashCounts: null }), TZ, "x");

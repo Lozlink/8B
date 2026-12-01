@@ -3,7 +3,10 @@ import type { NextConfig } from "next";
 const securityHeaders = [
   { key: "X-Frame-Options", value: "DENY" },
   { key: "X-Content-Type-Options", value: "nosniff" },
-  { key: "Referrer-Policy", value: "same-origin" },
+  // Not `same-origin`: YouTube's embedded player refuses to play (error 153) when the request
+  // carries no Referer, and the music player runs inside every staff screen. This sends other sites
+  // the origin only (https://app.8balllounge.com.au), never a path.
+  { key: "Referrer-Policy", value: "strict-origin-when-cross-origin" },
   { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
 ];
 

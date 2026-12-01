@@ -8,6 +8,7 @@ import type { DayCloseDTO } from "@/lib/domain/types";
 import { formatDateTime } from "@/lib/format";
 import { formatCents } from "@/lib/pricing";
 import { countRows, describeDifference } from "./day-close";
+import { floatSourceText } from "./drawer";
 
 export interface ReportRow {
   label: string;
@@ -46,7 +47,9 @@ export function closeReportContent(c: DayCloseDTO, tz: string, heading: string):
     {
       title: "Cash drawer",
       rows: [
-        { label: "Float", value: formatCents(c.floatCents) },
+        { label: "Float", detail: floatSourceText(c.floatCounted, tz), value: formatCents(c.floatCents) },
+        { label: "Paid in", value: formatCents(c.paidInCents) },
+        { label: "Paid out", value: formatCents(c.paidOutCents) },
         { label: "Expected in drawer", value: formatCents(c.expectedCashCents) },
         { label: "Counted", value: formatCents(c.countedCashCents) },
         { label: "Difference", value: describeDifference(c.varianceCents), strong: true },

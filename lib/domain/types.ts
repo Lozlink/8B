@@ -261,6 +261,17 @@ export interface FloorDTO {
   products: ProductDTO[];
   /** Discounts staff can put on a bill (active ones from Square, by name). Empty if none exist. */
   discounts: DiscountDTO[];
+  /** The cash drawer for the business day running now: whether the float has been counted. */
+  drawer: FloorDrawerDTO;
+}
+
+/** The floor shows "Count the float" until `opened`. Moves on every iPad when it's counted. */
+export interface FloorDrawerDTO {
+  /** YYYY-MM-DD: the business day running now. */
+  businessDate: string;
+  opened: boolean;
+  /** What to start the count with: the last float counted or closed, else $200. */
+  suggestedFloatCents: number;
 }
 
 export interface SessionDetailDTO {
@@ -539,6 +550,117 @@ export interface EnquiryDTO {
 }
 
 // ---------------------------------------------------------------------------
+// Music: YouTube played by one of the iPads (AirPlayed to the Sonos), queued from the Music screen
+// on any iPad (lib/server/tv.ts, docs/MUSIC.md). The "Tv" names and tv_* tables are from the first
+// version, which played on a TV: "the player" is now whichever iPad staff chose.
+// ---------------------------------------------------------------------------
+
+/**
+ * idle  — nothing to play (empty queue, no house playlist).
+ * queue — playing a track staff added (`now.itemId`).
+ * house — the queue is empty, so the house playlist is playing.
+ */
+export type TvMode = "idle" | "queue" | "house";
+
+export type TvItemStatus = "queued" | "playing" | "played" | "skipped" | "failed" | "removed";
+
+/** One YouTube video. The thumbnail comes from `thumbnailUrl(videoId)` in lib/domain/youtube.ts. */
+export interface TvTrackDTO {
+  videoId: string;
+  title: string;
+  channel: string | null;
+  /** Seconds. null when YouTube didn't say (pasted links). */
+  durationS: number | null;
+}
+
+export interface TvQueueItemDTO extends TvTrackDTO {
+  id: string;
+  status: TvItemStatus;
+  /** ISO */
+  addedAt: string;
+  addedByName: string | null;
+  /** ISO. When it stopped playing (played, skipped, failed) or was taken off the queue. */
+  endedAt: string | null;
+  /** Why it didn't play (status "failed"), staff-readable. */
+  error: string | null;
+}
+
+/** GET /api/tv: everything the staff Music screen shows. */
+export interface TvDTO {
+  /** Server clock (ISO), to work out how far into the track the player is now. */
+  serverNow: string;
+  mode: TvMode;
+  /**
+   * What's on. null when idle, and in house mode until the player says which track it's on.
+   * `positionS` was the playhead at `positionAt` (ISO): while playing and not paused, add the
+   * time since. Both null before the player has reported.
+   */
+  now:
+    | (Omit<TvTrackDTO, "title"> & {
+        title: string | null;
+        /** The queue item (mode "queue"); null for a house track. */
+        itemId: string | null;
+        addedByName: string | null;
+        positionS: number | null;
+        positionAt: string | null;
+      })
+    | null;
+  paused: boolean;
+  /** 0–100 */
+  volume: number;
+  /** Waiting to play, in play order. */
+  queue: TvQueueItemDTO[];
+  /** The last 10 that finished (played, skipped or failed), newest first. */
+  recent: TvQueueItemDTO[];
+  /** Plays whenever the queue is empty. */
+  house: { playlistId: string; title: string | null } | null;
+  /** The iPad that plays the music. Compare `deviceId` with `MeDTO.device.id` to know if it's this one. */
+  player: {
+    /** null: no iPad has been chosen (nothing plays until one is). */
+    deviceId: string | null;
+    deviceLabel: string | null;
+    /** The chosen iPad has checked in within the last 45 s (it has the app open). */
+    online: boolean;
+    /** ISO */
+    lastSeenAt: string | null;
+    /** What the player says is stopping it (e.g. the video needs a tap). Staff-readable. */
+    error: string | null;
+  };
+  /** YOUTUBE_API_KEY is set, so search works. Without it, staff paste links. */
+  searchEnabled: boolean;
+}
+
+/** GET/POST /api/tv/player: what the player iPad needs to play. */
+export interface TvPlayerDTO {
+  /**
+   * The iPad chosen to play. Only that device plays: on any other, the player stays off. Player
+   * calls from any other device change nothing and just answer with this.
+   */
+  playerDeviceId: string | null;
+  mode: TvMode;
+  /** mode "queue": the item to play. Report its end with `next(item.id, …)`. */
+  item: (TvTrackDTO & { id: string }) | null;
+  /** Seconds into `item` to start at: non-zero when the player reloads mid-track. */
+  startAtS: number;
+  /**
+   * The house playlist, in every mode, so the player sees it change. `index` is the playlist
+   * position to start at when the house playlist (re)starts.
+   */
+  house: { playlistId: string; index: number } | null;
+  /** The next few queued tracks. */
+  upNext: TvTrackDTO[];
+  queuedCount: number;
+  paused: boolean;
+  /** 0–100 */
+  volume: number;
+  /**
+   * Goes up by one each time staff tap Skip or Play now. The player remembers the value it started
+   * with and skips once each time it sees a higher one.
+   */
+  skipSeq: number;
+}
+
+// ---------------------------------------------------------------------------
 // Profit (manager only)
 // ---------------------------------------------------------------------------
 
@@ -641,8 +763,13 @@ export interface DayCloseDTO {
   approvedByName: string | null;
   deviceLabel: string | null;
   floatCents: number;
+  /** Where the float came from: the count when the day opened, or null when it was typed at close. */
+  floatCounted: { at: string; byName: string } | null;
+  /** Cash paid into and out of the drawer that day (voided ones left out), as they stood at close. */
+  paidInCents: number;
+  paidOutCents: number;
   countedCashCents: number;
-  /** floatCents + cash taken − cash refunded, at the moment of closing. */
+  /** floatCents + cash taken − cash refunded + paid in − paid out, at the moment of closing. */
   expectedCashCents: number;
   /** counted − expected. Negative = short. */
   varianceCents: number;
@@ -652,6 +779,41 @@ export interface DayCloseDTO {
   /** Why it was closed again. */
   reason: string | null;
   totals: DayCloseTotals;
+}
+
+/** One count of the float when a business day opened. Never changes once written. */
+export interface DayOpenDTO {
+  id: string;
+  /** YYYY-MM-DD */
+  businessDate: string;
+  /** 1 = the day's first count; higher = recounted (a manager approved, with a reason). */
+  seq: number;
+  /** ISO */
+  openedAt: string;
+  openedByName: string;
+  approvedByName: string | null;
+  deviceLabel: string | null;
+  floatCents: number;
+  note: string | null;
+  /** Why it was recounted. null on the first count. */
+  reason: string | null;
+}
+
+export type CashMovementKind = "in" | "out";
+
+/** Cash put into ("in") or taken out of ("out") the drawer, other than a sale or refund. */
+export interface CashMovementDTO {
+  id: string;
+  kind: CashMovementKind;
+  /** Always positive; `kind` says which way. */
+  amountCents: number;
+  reason: string;
+  /** ISO */
+  at: string;
+  byName: string;
+  deviceLabel: string | null;
+  /** Set once a manager voids it; a voided movement no longer counts. */
+  voided: { at: string; byName: string; approvedByName: string; reason: string } | null;
 }
 
 /** What the End of day screen needs for one business day. */
@@ -666,10 +828,33 @@ export interface DayCloseStateDTO {
   to: string;
   /** The day's figures right now. */
   totals: DayCloseTotals;
-  /** The float to start the form with: the last close's, else $200. */
+  /**
+   * The float to start the close form with: the day's opening count when there is one (and then
+   * the close must use exactly that), else this day's last close, else the last float anyone
+   * counted or closed, else $200.
+   */
   suggestedFloatCents: number;
-  /** totals.cashCents − totals.refundCashCents. Add the float for what should be in the drawer. */
+  /**
+   * totals.cashCents − totals.refundCashCents + paidInCents − paidOutCents. Add the float for what
+   * should be in the drawer. Send it back as `expectedCashMovementCents` when closing.
+   */
   cashMovementCents: number;
+  /** The float count that stands for this day (the latest), or null when the day wasn't opened. */
+  opening: DayOpenDTO | null;
+  /** Every count of this day's float, newest first. */
+  opens: DayOpenDTO[];
+  /** true when the float has been counted already: counting it again needs a manager PIN and a reason. */
+  openNeedsManager: boolean;
+  /**
+   * false for a day that is over and was never opened: a day can only be opened while it is
+   * running, so an earlier day's float is typed when it is closed instead.
+   */
+  canOpen: boolean;
+  /** Paid in and paid out in this day's window, oldest first, voided ones included. */
+  movements: CashMovementDTO[];
+  /** Sums of the movements that count (not voided). */
+  paidInCents: number;
+  paidOutCents: number;
   /**
    * Tables still running or paused. The day can't be closed while there are any (current day only;
    * always empty for an earlier day).

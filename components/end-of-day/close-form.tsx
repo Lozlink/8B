@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { MUTED } from "@/components/end-of-day/day-figures";
 import { Button, Field, inputClass } from "@/components/ui";
+import { countedByline } from "@/lib/client/drawer";
 import {
   DENOMINATIONS,
   NOTE_MAX,
@@ -22,10 +23,15 @@ import {
   type CountMode,
   type Counts,
 } from "@/lib/client/day-close";
+import type { DayOpenDTO } from "@/lib/domain/types";
 import { formatCents } from "@/lib/pricing";
 
-/** What staff have typed so far. Lives above the form so a reload doesn't lose it. */
-export function useCloseForm(suggestedFloatCents: number) {
+/**
+ * What staff have typed so far. Lives above the form so a reload doesn't lose it.
+ * `fixedFloatCents`: the float counted when the day opened. The close must use exactly it, so
+ * whatever was typed in the float field is set aside.
+ */
+export function useCloseForm(suggestedFloatCents: number, fixedFloatCents: number | null = null) {
   // null = untouched: follow the suggestion.
   const [floatTyped, setFloatTyped] = useState<string | null>(null);
   const [mode, setMode] = useState<CountMode>("notes");
@@ -33,10 +39,10 @@ export function useCloseForm(suggestedFloatCents: number) {
   const [totalText, setTotalText] = useState("");
   const [note, setNote] = useState("");
 
-  const floatText = floatTyped ?? floatFieldText(suggestedFloatCents);
+  const floatText = fixedFloatCents !== null ? floatFieldText(fixedFloatCents) : (floatTyped ?? floatFieldText(suggestedFloatCents));
 
   return {
-    dirty: hasTypedInput({ floatTyped, counts, totalText, note }),
+    dirty: hasTypedInput({ floatTyped: fixedFloatCents !== null ? null : floatTyped, counts, totalText, note }),
     floatText,
     mode,
     counts,
@@ -62,6 +68,8 @@ export type CloseFormState = ReturnType<typeof useCloseForm>;
 export function CashCountForm({
   form,
   cashMovementCents,
+  opening,
+  tz,
   tablesRunning,
   submitLabel,
   pending,
@@ -70,6 +78,9 @@ export function CashCountForm({
 }: {
   form: CloseFormState;
   cashMovementCents: number;
+  /** The float count that stands for the day: when there is one, the float is fixed to it. */
+  opening: DayOpenDTO | null;
+  tz: string;
   tablesRunning: boolean;
   submitLabel: string;
   pending: boolean;
@@ -89,16 +100,24 @@ export function CashCountForm({
   return (
     <div className="grid grid-cols-1 gap-5 lg:grid-cols-[minmax(0,1fr)_20rem] lg:items-start">
       <div className="flex flex-col gap-5">
-        <Field label="Float (cash in the drawer before the first sale)">
-          <input
-            className={`${inputClass} tabular-nums`}
-            inputMode="decimal"
-            autoComplete="off"
-            value={floatText}
-            onChange={(e) => form.setFloatText(e.target.value)}
-            placeholder="200.00"
-          />
-        </Field>
+        {opening ? (
+          <div className="rounded-xl border border-line bg-surface px-4 py-3">
+            <p className="text-sm font-semibold text-muted">Float</p>
+            <p className="text-2xl font-bold tabular-nums">{formatCents(opening.floatCents)}</p>
+            <p className="text-sm text-muted tabular-nums">{countedByline(opening.openedAt, opening.openedByName, tz)}</p>
+          </div>
+        ) : (
+          <Field label="Float (cash in the drawer before the first sale)">
+            <input
+              className={`${inputClass} tabular-nums`}
+              inputMode="decimal"
+              autoComplete="off"
+              value={floatText}
+              onChange={(e) => form.setFloatText(e.target.value)}
+              placeholder="200.00"
+            />
+          </Field>
+        )}
 
         <fieldset className="flex flex-col gap-3">
           <legend className="mb-1 text-sm font-semibold text-muted">How do you want to enter the cash?</legend>
@@ -189,7 +208,7 @@ export function CashCountForm({
               </dd>
             </div>
           </dl>
-          <p className="pb-2 text-sm text-muted">Expected is the float plus the cash taken, less cash refunded.</p>
+          <p className="pb-2 text-sm text-muted">Expected is the float plus the cash taken and paid in, less cash refunded and paid out.</p>
         </section>
 
         {!check.ok && check.reason ? <p className={`text-sm ${MUTED}`}>{check.reason}</p> : null}

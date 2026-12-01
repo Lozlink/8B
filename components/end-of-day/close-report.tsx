@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { DayFigures, MUTED } from "@/components/end-of-day/day-figures";
 import { countRows, describeDifference } from "@/lib/client/day-close";
+import { floatSourceText } from "@/lib/client/drawer";
 import type { DayCloseDTO } from "@/lib/domain/types";
 import { formatDateTime } from "@/lib/format";
 import { formatCents } from "@/lib/pricing";
@@ -64,7 +65,17 @@ export function CloseReport({
         <section aria-label="Cash" className="rounded-2xl border border-line bg-bg px-4 py-2 print:border-black print:bg-white">
           <h3 className={`pt-2 text-sm font-semibold ${MUTED}`}>Cash drawer</h3>
           <dl className="divide-y divide-line print:divide-black">
-            <CashLine label="Float" value={formatCents(c.floatCents)} />
+            <CashLine
+              label="Float"
+              value={
+                <>
+                  {formatCents(c.floatCents)}
+                  <span className={`block text-sm font-normal ${MUTED}`}>{floatSourceText(c.floatCounted, tz)}</span>
+                </>
+              }
+            />
+            <CashLine label="Paid in" value={formatCents(c.paidInCents)} />
+            <CashLine label="Paid out" value={formatCents(c.paidOutCents)} />
             <CashLine label="Expected in drawer" value={formatCents(c.expectedCashCents)} />
             <CashLine label="Counted" value={formatCents(c.countedCashCents)} />
             <CashLine label="Difference" strong value={describeDifference(c.varianceCents)} />

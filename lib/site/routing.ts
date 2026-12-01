@@ -22,7 +22,7 @@ const WWW_HOST = `www.${SITE_HOST}`;
 const SITE_PREFIX = "/site";
 
 /** The staff app's own pages. On the public host these belong to the app host. */
-const APP_PATHS = ["/login", "/enrol", "/unpaid", "/summary", "/admin", "/end-of-day"] as const;
+const APP_PATHS = ["/login", "/enrol", "/unpaid", "/summary", "/admin", "/end-of-day", "/music"] as const;
 
 /** "Example.com:3000" → "example.com". */
 export function hostname(host: string | null | undefined): string {

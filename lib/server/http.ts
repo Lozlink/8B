@@ -20,6 +20,7 @@ const CONSTRAINT_MESSAGES: Record<string, string> = {
   staff_active_name_uniq: "Someone with that name already exists.",
   tables_name_uniq: "A table with that name already exists.",
   day_closes_business_date_seq_key: "Someone else has just closed this day. Reload the End of day screen.",
+  day_opens_business_date_seq_key: "Someone else has just counted the float. Reload and check it.",
 };
 
 export function errorResponse(e: unknown): NextResponse<ApiErrorBody> {

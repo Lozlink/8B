@@ -74,7 +74,10 @@ export function cashCountsPayload(counts: Counts): Record<string, number> | null
   return Object.keys(out).length > 0 ? out : null;
 }
 
-/** What should be in the drawer: the float plus the cash that came in, less the cash refunded. */
+/**
+ * What should be in the drawer: the float plus `cashMovementCents` (cash taken and paid in, less
+ * cash refunded and paid out).
+ */
 export function expectedCashCents(floatCents: number, cashMovementCents: number): number {
   return floatCents + cashMovementCents;
 }

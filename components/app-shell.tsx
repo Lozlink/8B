@@ -6,12 +6,15 @@ import { useSyncExternalStore, type ReactNode } from "react";
 import { BrandMark, Button } from "@/components/ui";
 import { api } from "@/lib/client/api";
 import { FloorProvider, useFloor } from "@/lib/client/floor-context";
+import { MusicProvider } from "@/lib/client/music-context";
+import { MiniPlayer } from "@/components/player/mini-player";
 import { useAction } from "@/lib/client/use-action";
 import { APP_ORIGIN, isSiteHost } from "@/lib/site/routing";
 
 const NAV = [
   { href: "/", label: "Floor" },
   { href: "/unpaid", label: "Unpaid" },
+  { href: "/music", label: "Music" },
   { href: "/summary", label: "Summary" },
   { href: "/admin", label: "Admin" },
 ] as const;
@@ -124,6 +127,8 @@ function Chrome({ children }: { children: ReactNode }) {
       <MovedBanner />
       {degraded && !offline ? <DegradedBanner /> : null}
       <main className="flex-1 px-4 py-4 pb-[calc(env(safe-area-inset-bottom)+1rem)]">{children}</main>
+      {/* Mounted once here, so the music keeps playing while staff move between screens. */}
+      <MiniPlayer />
       {offline ? <OfflineOverlay /> : null}
     </div>
   );
@@ -132,7 +137,9 @@ function Chrome({ children }: { children: ReactNode }) {
 export function AppShell({ children }: { children: ReactNode }) {
   return (
     <FloorProvider>
-      <Chrome>{children}</Chrome>
+      <MusicProvider>
+        <Chrome>{children}</Chrome>
+      </MusicProvider>
     </FloorProvider>
   );
 }

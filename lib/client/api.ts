@@ -19,8 +19,11 @@
 import type {
   AdminStateDTO,
   AuditEntryDTO,
+  CashMovementDTO,
+  CashMovementKind,
   DayCloseDTO,
   DayCloseStateDTO,
+  DayOpenDTO,
   EnquiryDTO,
   FloorDTO,
   MarkPaidOutcome,
@@ -33,6 +36,9 @@ import type {
   SettledMethod,
   StaffRole,
   SummaryDTO,
+  TvDTO,
+  TvPlayerDTO,
+  TvTrackDTO,
 } from "@/lib/domain/types";
 import type { CheckoutStatus } from "@/lib/domain/machine";
 
@@ -327,7 +333,9 @@ export const api = {
    * day's figures as they stand. Nothing is locked: bills can still be taken afterwards (the screen
    * then shows the day has moved since it was closed).
    *   date               — omit for the business day running now; a future date is refused.
-   *   floatCents         — cash in the drawer before the first sale.
+   *   floatCents         — cash in the drawer before the first sale. When the day was opened
+   *                        (`DayCloseStateDTO.opening`), it must be exactly that count's float:
+   *                        otherwise 409 `float_changed` (it was recounted): reload.
    *   countedCashCents   — what is in the drawer now, float included.
    *   cashCounts         — optional: face value in cents → how many. Must add up to countedCashCents.
    *   expectedTakingsCents — `DayCloseStateDTO.totals.takingsCents` as the screen showed it.
@@ -352,6 +360,31 @@ export const api = {
     managerPin?: string;
     reason?: string;
   }) => post<{ close: DayCloseDTO }>("/api/day-close", body),
+
+  // --- cash drawer: the float and paid in / paid out (lib/server/drawer.ts) -------
+  /**
+   * Counts the float into the drawer: opens the business day. Any staff member can make the day's
+   * first count, for the day running now only (omit `date`). Counting again (a recount) needs
+   * `managerPin` and `reason`, and may name an earlier `date` that was opened.
+   *   floatCents — whole cents, a multiple of 5, $0 to $100,000.
+   *   409 `already_open` — counted already and no PIN sent: offer the manager recount.
+   *   409 `cant_open`    — a day that is over and was never opened: type its float at close.
+   * The same first count sent twice within two minutes answers with the count already made.
+   */
+  countFloat: (body: { date?: string; floatCents: number; note?: string; managerPin?: string; reason?: string }) =>
+    post<{ open: DayOpenDTO }>("/api/drawer", { op: "open", ...body }),
+  /**
+   * Cash paid into or out of the drawer now (not a sale or a refund). Any staff member; `reason`
+   * is required (3–200 characters). `id`: a fresh `crypto.randomUUID()` per entry, kept across
+   * retries of that entry, so a retry after a lost answer can't record it twice (same id, same
+   * details: the first answer again; same id, different details: 409).
+   *   amountCents — whole cents, a multiple of 5, 5c to $10,000.
+   */
+  payInOut: (body: { id: string; kind: CashMovementKind; amountCents: number; reason: string }) =>
+    post<{ movement: CashMovementDTO }>("/api/drawer", { op: "move", ...body }),
+  /** A manager voids a paid in or out entered by mistake. It stays on record, struck through. 409 if already voided. */
+  voidPayInOut: (id: string, managerPin: string, reason: string) =>
+    post<{ movement: CashMovementDTO }>("/api/drawer", { op: "void", id, managerPin, reason }),
 
   // --- admin (requires elevation cookie from adminElevate) -------------------
   adminElevate: (pin: string) =>
@@ -441,6 +474,60 @@ export const api = {
   pairTerminal: () => post<PairingCodeDTO>("/api/admin/terminal/pair"),
   pairStatus: (codeId: string) => get<PairingCodeDTO>(`/api/admin/terminal/pair?codeId=${enc(codeId)}`),
   unpairTerminal: (reason: string) => post<{ ok: true }>("/api/admin/terminal/unpair", { reason }),
+
+  // --- Music: YouTube played by one iPad, AirPlayed to the Sonos (docs/MUSIC.md) ---
+  // Staff (any signed-in staff member). Every POST answers with the whole fresh TvDTO, so the screen
+  // can show it straight away. Errors: 400 bad link / not playable, 404 not_found (item gone),
+  // 409 conflict (queue full, already queued), 502 youtube_error (YouTube unreachable).
+  tv: () => get<TvDTO>("/api/tv"),
+  /** Makes THIS iPad the one that plays the music. Any other iPad that was playing stops. */
+  tvClaimPlayer: () => post<TvDTO>("/api/tv", { op: "claim-player" }),
+  /** No iPad plays the music any more (from any iPad). The queue stays as it is. */
+  tvReleasePlayer: () => post<TvDTO>("/api/tv", { op: "release-player" }),
+  /**
+   * `link`: a YouTube link or a bare video id (search results pass `videoId`). `durationS` is passed
+   * on from a search result; pasted links have none. A playlist-only link is a 400.
+   */
+  tvAdd: (link: string, durationS?: number | null) =>
+    post<TvDTO>("/api/tv", { op: "add", link, durationS: durationS ?? undefined }),
+  /** Off the queue. The track playing now is skipped instead. */
+  tvRemove: (itemId: string) => post<TvDTO>("/api/tv", { op: "remove", itemId }),
+  /** To the front of the queue. */
+  tvPlayNext: (itemId: string) => post<TvDTO>("/api/tv", { op: "play-next", itemId }),
+  /** To the front of the queue, and skip whatever is on now. */
+  tvPlayNow: (itemId: string) => post<TvDTO>("/api/tv", { op: "play-now", itemId }),
+  tvSkip: () => post<TvDTO>("/api/tv", { op: "skip" }),
+  tvPause: (paused: boolean) => post<TvDTO>("/api/tv", { op: "pause", paused }),
+  /** 0–100, whole numbers. Debounce a slider before calling. */
+  tvVolume: (volume: number) => post<TvDTO>("/api/tv", { op: "volume", volume }),
+  /** Empties the queue (what's playing now finishes). */
+  tvClear: () => post<TvDTO>("/api/tv", { op: "clear" }),
+  /** A playlist link (anything with list=) or id; null takes the house playlist off. Mixes are a 400. */
+  tvHouse: (link: string | null) => post<TvDTO>("/api/tv", { op: "house", link }),
+  /**
+   * Up to 12 embeddable videos. 503 youtube_not_configured without YOUTUBE_API_KEY (check
+   * `TvDTO.searchEnabled` first); 503 youtube_quota once the day's searches are used up.
+   */
+  tvSearch: (q: string) => get<{ results: TvTrackDTO[] }>(`/api/tv/search?q=${enc(q)}`),
+
+  // The player (the iPad chosen with tvClaimPlayer; device check only). Every call answers with the
+  // fresh TvPlayerDTO. From any other device these change nothing (see `playerDeviceId`).
+  tvPlayer: () => get<TvPlayerDTO>("/api/tv/player"),
+  /** On start or reload: carries on with the queue item that was playing, or picks what's next. */
+  tvPlayerResume: () => post<TvPlayerDTO>("/api/tv/player", { op: "resume" }),
+  /**
+   * A track finished. `endedItemId`: the queue item that ended, or null for a house track (or to ask
+   * whether anything is queued). Answers with what to play next. Safe to send twice: a stale
+   * `endedItemId` changes nothing.
+   */
+  tvPlayerNext: (endedItemId: string | null, outcome: "played" | "skipped" | "failed", error?: string) =>
+    post<TvPlayerDTO>("/api/tv/player", { op: "next", endedItemId, outcome, error }),
+  /** House mode only: the track the playlist moved on to. Ignored in other modes. */
+  tvPlayerNowPlaying: (t: { videoId: string; title: string | null; channel: string | null; houseIndex: number | null }) =>
+    post<TvPlayerDTO>("/api/tv/player", { op: "now-playing", ...t }),
+  /** Every ~15 s and after each change: where the playhead is, and anything stopping playback. */
+  tvPlayerHeartbeat: (h: { positionS: number | null; durationS: number | null; error: string | null }) =>
+    post<TvPlayerDTO>("/api/tv/player", { op: "heartbeat", ...h }),
 
   enquiries: () => get<{ enquiries: EnquiryDTO[] }>("/api/admin/enquiries"),
   setEnquiryHandled: (id: string, handled: boolean) => post<{ ok: true }>("/api/admin/enquiries", { id, handled }),

@@ -186,6 +186,21 @@ export function mailEnv(): MailEnv | null {
   return mail;
 }
 
+/**
+ * Optional: YouTube Data API key for search on the Music screen (lib/youtube/client.ts). null when
+ * it isn't set (staff paste links instead) or is still dotenvx ciphertext. Not cached, so a test
+ * can change it.
+ */
+export function youtubeApiKey(): string | null {
+  const v = process.env.YOUTUBE_API_KEY?.trim();
+  if (!v) return null;
+  if (ENCRYPTED.test(v)) {
+    console.error("[env] YOUTUBE_API_KEY: still dotenvx-encrypted (is DOTENV_PRIVATE_KEY_PRODUCTION set?)");
+    return null;
+  }
+  return v;
+}
+
 /** Tests only: forget validated values so a test can change process.env. */
 export function resetEnvCacheForTests(): void {
   core = null;

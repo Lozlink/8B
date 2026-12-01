@@ -23,6 +23,19 @@ export function currentBusinessDate(now: Date, startMinute: number, tz: string):
   return { y: prev.getUTCFullYear(), m: prev.getUTCMonth() + 1, d: prev.getUTCDate() };
 }
 
+const YMD_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+/** "2026-11-21" → { y, m, d }. null when it isn't written that way or isn't a real date (31 February). */
+export function ymdFromText(text: string): LocalYMD | null {
+  const m = YMD_RE.exec(text);
+  if (!m) return null;
+  const ymd = { y: Number(m[1]), m: Number(m[2]), d: Number(m[3]) };
+  // Date.UTC rolls 31 February over into March; a date that doesn't survive the round trip isn't one.
+  const back = new Date(Date.UTC(ymd.y, ymd.m - 1, ymd.d));
+  if (back.getUTCFullYear() !== ymd.y || back.getUTCMonth() !== ymd.m - 1 || back.getUTCDate() !== ymd.d) return null;
+  return ymd;
+}
+
 export function formatYMD(d: LocalYMD): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.y}-${pad(d.m)}-${pad(d.d)}`;
