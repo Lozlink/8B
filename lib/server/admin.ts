@@ -2,7 +2,7 @@ import "server-only";
 import { formatLocalTime, parseLocalTime, price, type PricingRateCard } from "@/lib/pricing";
 import type { AdminStateDTO, PairingCodeDTO, StaffRole } from "@/lib/domain/types";
 import * as squareTerminal from "@/lib/square/terminal";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { assertPinUnique, hashPin, type Actor, type Manager } from "./auth";
 import { audit } from "./audit";
 import { db, withTx, type Tx } from "./db";
@@ -34,8 +34,8 @@ const sortedDays = (days: number[]) => [...new Set(days)].sort((a, b) => a - b);
 export async function getAdminState(manager: Manager): Promise<AdminStateDTO> {
   const q = db();
   const [tables, rateCards, settings, staff, devices, products, catalog, squareCash, discounts, held, stock, openEnquiries] = await Promise.all([
-    q<{ id: string; name: string; sort_order: number; active: boolean }[]>`
-      select id, name, sort_order, active from public.tables order by sort_order, name`,
+    q<{ id: string; name: string; sort_order: number; active: boolean; public_token: string }[]>`
+      select id, name, sort_order, active, public_token from public.tables order by sort_order, name`,
     q<RateCardRow[]>`
       select id, name, cents_per_hour, days_of_week, start_local::text as start_local,
              end_local::text as end_local, priority, active
@@ -71,7 +71,7 @@ export async function getAdminState(manager: Manager): Promise<AdminStateDTO> {
       },
     },
     squareCash,
-    tables: tables.map((t) => ({ id: t.id, name: t.name, sortOrder: t.sort_order, active: t.active })),
+    tables: tables.map((t) => ({ id: t.id, name: t.name, sortOrder: t.sort_order, active: t.active, publicToken: t.public_token })),
     rateCards: rateCards.map((r) => ({
       id: r.id,
       name: r.name,
@@ -143,6 +143,31 @@ export async function updateTable(
       where id = ${id}
       returning id, name, sort_order, active`;
     await audit(tx, { ...by(actor, m), action: "table.update", entity: "table", entityId: id, before, after, reason: r });
+  });
+}
+
+/**
+ * A new QR code for a table: a fresh random token, so the printed code that pointed at the old one
+ * (and any photo of it) stops opening the table's page. The audit keeps both.
+ */
+export async function newTableQr(actor: Actor, m: Manager, id: string, reason: string): Promise<void> {
+  const r = reasonOf(reason);
+  // 9 random bytes → 12 URL-safe characters.
+  const token = randomBytes(9).toString("base64url");
+  await withTx(async (tx) => {
+    const [before] = await tx<{ id: string; name: string; public_token: string }[]>`
+      select id, name, public_token from public.tables where id = ${id} for update`;
+    if (!before) throw notFound("Table not found.");
+    await tx`update public.tables set public_token = ${token} where id = ${id}`;
+    await audit(tx, {
+      ...by(actor, m),
+      action: "table.qr_replaced",
+      entity: "table",
+      entityId: id,
+      before: { name: before.name, publicToken: before.public_token },
+      after: { name: before.name, publicToken: token },
+      reason: r,
+    });
   });
 }
 

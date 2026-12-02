@@ -29,6 +29,10 @@ describe("the public host, for a visitor", () => {
   it("serves any other page from under /site, so an unknown one is the site's own 404", () => {
     expect(at(SITE, "/pricing")).toEqual({ kind: "rewrite", pathname: "/site/pricing" });
   });
+  it("serves the QR code pages: a table's page and song requests", () => {
+    expect(at(SITE, "/t/3f9a1c0b7d2e")).toEqual({ kind: "rewrite", pathname: "/site/t/3f9a1c0b7d2e" });
+    expect(at(SITE, "/songs")).toEqual({ kind: "rewrite", pathname: "/site/songs" });
+  });
   it("serves the site's robots.txt and sitemap", () => {
     expect(at(SITE, "/robots.txt")).toEqual({ kind: "rewrite", pathname: "/site/robots.txt" });
     expect(at(SITE, "/sitemap.xml")).toEqual({ kind: "rewrite", pathname: "/site/sitemap.xml" });

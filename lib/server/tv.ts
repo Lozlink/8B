@@ -1,12 +1,12 @@
 import "server-only";
 import { z } from "zod";
-import type { TvDTO, TvItemStatus, TvMode, TvPlayerDTO, TvQueueItemDTO, TvTrackDTO } from "@/lib/domain/types";
+import type { PublicMusicDTO, TvDTO, TvItemStatus, TvMode, TvPlayerDTO, TvQueueItemDTO, TvTrackDTO } from "@/lib/domain/types";
 import { isMixId, isPlaylistId, parseYoutubeLink } from "@/lib/domain/youtube";
 import { youtube } from "@/lib/youtube/client";
 import type { Actor } from "./auth";
 import { db, withTx, type Db, type Tx } from "./db";
 import { youtubeApiKey } from "./env";
-import { AppError, badRequest, conflict, notFound } from "./errors";
+import { AppError, badRequest, conflict, notFound, tooMany } from "./errors";
 import { uuid } from "./schemas";
 
 /*
@@ -41,6 +41,14 @@ const UP_NEXT = 3;
 const RESUME_WINDOW_S = 600;
 const SEARCH_TTL_MS = 15 * 60_000;
 const SEARCH_CACHE_MAX = 100;
+/** A customer's request still waiting after this long has dropped off the staff list. */
+export const REQUEST_LAPSE_MIN = 180;
+/**
+ * Customers' share of YouTube searches: the Data API allows about 100 a day in all, and staff
+ * need the rest. Each phone also gets a handful every ten minutes. Answers from the cache are free.
+ */
+const CUSTOMER_SEARCHES_PER_DAY = 50;
+const CUSTOMER_SEARCHES_PER_PHONE = { minutes: 10, max: 8 } as const;
 
 // ---------------------------------------------------------------------------
 // Requests
@@ -62,6 +70,9 @@ export const tvCommandSchema = z.discriminatedUnion("op", [
   z.object({ op: z.literal("house"), link: link.nullable() }),
   z.object({ op: z.literal("claim-player") }),
   z.object({ op: z.literal("release-player") }),
+  z.object({ op: z.literal("approve-request"), requestId: uuid }),
+  z.object({ op: z.literal("decline-request"), requestId: uuid }),
+  z.object({ op: z.literal("requests-open"), open: z.boolean() }),
 ]);
 export type TvCommand = z.infer<typeof tvCommandSchema>;
 
@@ -116,6 +127,7 @@ interface StateRow {
   player_seen_at: Date | null;
   player_device_id: string | null;
   player_error: string | null;
+  requests_open: boolean;
 }
 
 interface ItemRow {
@@ -236,6 +248,13 @@ async function tvDto(q: Db): Promise<TvDTO> {
   const recent = await q<ItemRow[]>`
     select ${ITEM_COLUMNS(q)} from public.tv_queue i left join public.staff st on st.id = i.added_by
     where i.status in ('played', 'skipped', 'failed') order by i.ended_at desc limit ${RECENT}`;
+  const requests = await q<
+    { id: string; created_at: Date; video_id: string; title: string; channel: string | null; duration_s: number | null; table_name: string | null }[]
+  >`
+    select r.id, r.created_at, r.video_id, r.title, r.channel, r.duration_s, t.name as table_name
+    from public.song_requests r left join public.tables t on t.id = r.table_id
+    where r.status = 'pending' and r.created_at > now() - make_interval(mins => ${REQUEST_LAPSE_MIN})
+    order by r.created_at, r.id`;
   const [current] = s.now_item_id
     ? await q<ItemRow[]>`
         select ${ITEM_COLUMNS(q)} from public.tv_queue i left join public.staff st on st.id = i.added_by
@@ -283,6 +302,16 @@ async function tvDto(q: Db): Promise<TvDTO> {
       error: s.player_device_id ? s.player_error : null,
     },
     searchEnabled: youtubeApiKey() !== null,
+    requestsOpen: s.requests_open,
+    requests: requests.map((r) => ({
+      id: r.id,
+      createdAt: r.created_at.toISOString(),
+      videoId: r.video_id,
+      title: r.title,
+      channel: r.channel,
+      durationS: r.duration_s,
+      tableName: r.table_name,
+    })),
   };
 }
 
@@ -364,17 +393,39 @@ async function add(actor: Actor, raw: string, durationS: number | null): Promise
 
   await withTx(async (tx) => {
     const s = await lockState(tx);
-    const [{ n, dup }] = await tx<{ n: number; dup: boolean | null }[]>`
-      select count(*)::int as n, bool_or(video_id = ${videoId}) as dup from public.tv_queue where status = 'queued'`;
-    if (dup) throw conflict("That's already in the queue.");
-    if (n >= MAX_QUEUED) throw conflict(`The queue is full (${MAX_QUEUED} tracks). Take something off first.`);
-    await tx`
-      insert into public.tv_queue (video_id, title, channel, duration_s, position, added_by)
-      select ${videoId}, ${clean(info.title, 300) ?? videoId}, ${clean(info.channel, 200)}, ${durationS && durationS > 0 ? durationS : null},
-        coalesce(max(position), 0) + 1, ${actor.staffId}
-      from public.tv_queue`;
-    if (s.mode === "idle") await advance(tx, s);
+    const track = { videoId, title: clean(info.title, 300) ?? videoId, channel: clean(info.channel, 200), durationS };
+    await enqueue(tx, s, track, actor.staffId, "refuse");
   });
+}
+
+/**
+ * Puts a track at the back of the queue and returns its queue entry. A track already waiting is
+ * refused ("refuse", staff adding it twice) or that entry is returned ("reuse", a customer's
+ * request for something already queued). Starts playing if nothing was.
+ */
+async function enqueue(
+  tx: Tx,
+  s: StateRow,
+  t: { videoId: string; title: string; channel: string | null; durationS: number | null },
+  addedBy: string,
+  onDuplicate: "refuse" | "reuse",
+): Promise<string> {
+  const [{ n, dup }] = await tx<{ n: number; dup: string | null }[]>`
+    select count(*)::int as n, (array_agg(id order by position) filter (where video_id = ${t.videoId}))[1]::text as dup
+    from public.tv_queue where status = 'queued'`;
+  if (dup) {
+    if (onDuplicate === "reuse") return dup;
+    throw conflict("That's already in the queue.");
+  }
+  if (n >= MAX_QUEUED) throw conflict(`The queue is full (${MAX_QUEUED} tracks). Take something off first.`);
+  const [row] = await tx<{ id: string }[]>`
+    insert into public.tv_queue (video_id, title, channel, duration_s, position, added_by)
+    select ${t.videoId}, ${t.title}, ${t.channel}, ${t.durationS && t.durationS > 0 ? t.durationS : null},
+      coalesce(max(position), 0) + 1, ${addedBy}
+    from public.tv_queue
+    returning id`;
+  if (s.mode === "idle") await advance(tx, s);
+  return row.id;
 }
 
 async function setHouse(raw: string | null): Promise<void> {
@@ -443,6 +494,34 @@ async function control(tx: Tx, s: StateRow, cmd: Control, actor: Actor): Promise
         await tx`update public.tv_state set player_device_id = null, player_seen_at = null, player_error = null where id = 1`;
       }
       return;
+    case "requests-open":
+      if (s.requests_open !== cmd.open) await tx`update public.tv_state set requests_open = ${cmd.open} where id = 1`;
+      return;
+    case "approve-request":
+    case "decline-request": {
+      const [r] = await tx<
+        { status: string; lapsed: boolean; video_id: string; title: string; channel: string | null; duration_s: number | null }[]
+      >`
+        select status, created_at <= now() - make_interval(mins => ${REQUEST_LAPSE_MIN}) as lapsed,
+          video_id, title, channel, duration_s
+        from public.song_requests where id = ${cmd.requestId} for update`;
+      if (!r) throw notFound("That request isn't there any more.");
+      if (r.status !== "pending") throw conflict("Someone has already dealt with that request.");
+      if (cmd.op === "decline-request") {
+        await tx`
+          update public.song_requests set status = 'declined', decided_at = now(), decided_by = ${actor.staffId}
+          where id = ${cmd.requestId}`;
+        return;
+      }
+      if (r.lapsed) throw conflict("That request is over 3 hours old, so it has dropped off.");
+      const track = { videoId: r.video_id, title: r.title, channel: r.channel, durationS: r.duration_s };
+      const itemId = await enqueue(tx, s, track, actor.staffId, "reuse");
+      await tx`
+        update public.song_requests
+        set status = 'approved', decided_at = now(), decided_by = ${actor.staffId}, queue_item_id = ${itemId}
+        where id = ${cmd.requestId}`;
+      return;
+    }
     case "remove": {
       const [it] = await tx<{ status: TvItemStatus }[]>`select status from public.tv_queue where id = ${cmd.itemId} for update`;
       if (!it) throw notFound("That track isn't in the queue any more.");
@@ -584,17 +663,34 @@ async function heartbeat(device: PlayerDevice, cmd: Extract<PlayerCommand, { op:
 
 const searchCache = new Map<string, { at: number; results: TvTrackDTO[] }>();
 
-/** Embeddable videos for `q`. The same search within 15 minutes is answered from memory. */
-export async function searchTv(raw: string): Promise<TvTrackDTO[]> {
+const searchUnavailable = () =>
+  new AppError(503, "search_unavailable", "Search is taking a breather. Paste a YouTube link instead.");
+
+/**
+ * Embeddable videos for `q`. The same search within 15 minutes is answered from memory, for staff
+ * and customers alike. `customer`: the search came from a QR page, so it spends the customers'
+ * share (`source` is the phone's keyed address hash, see `customerSource`).
+ */
+export async function searchTv(raw: string, customer?: { source: string }): Promise<TvTrackDTO[]> {
   const key = youtubeApiKey();
-  if (!key) throw new AppError(503, "youtube_not_configured", "Search isn't set up. Paste links from the YouTube app instead.");
+  if (!key) {
+    throw customer ? searchUnavailable() : new AppError(503, "youtube_not_configured", "Search isn't set up. Paste links from the YouTube app instead.");
+  }
   const q = clean(raw, 100);
-  if (!q || q.length < 2) throw badRequest("Type at least two letters to search.");
+  if (!q || q.length < 2) throw badRequest(customer ? "Type a little more." : "Type at least two letters to search.");
   const cacheKey = q.toLowerCase();
   const hit = searchCache.get(cacheKey);
   if (hit && Date.now() - hit.at < SEARCH_TTL_MS) return hit.results;
 
-  const results = await youtube().search(q, key);
+  if (customer) await spendCustomerSearch(customer.source);
+  let results: TvTrackDTO[];
+  try {
+    results = await youtube().search(q, key);
+  } catch (e) {
+    // Customers get one message for "no search right now", whatever the reason.
+    if (customer && e instanceof AppError && e.status === 503) throw searchUnavailable();
+    throw e;
+  }
   searchCache.delete(cacheKey);
   searchCache.set(cacheKey, { at: Date.now(), results });
   while (searchCache.size > SEARCH_CACHE_MAX) {
@@ -603,6 +699,53 @@ export async function searchTv(raw: string): Promise<TvTrackDTO[]> {
     searchCache.delete(oldest);
   }
   return results;
+}
+
+/** Counts a customer search against the phone's and the day's share, or refuses it. */
+async function spendCustomerSearch(source: string): Promise<void> {
+  const outcome = await withTx(async (tx) => {
+    // One at a time, so a burst can't all pass the count before any is recorded.
+    await tx`select pg_advisory_xact_lock(hashtext(${"public-search"}))`;
+    const [n] = await tx<{ day: number; phone: number }[]>`
+      select count(*)::int as day,
+        count(*) filter (
+          where source_hash = ${source} and at > now() - make_interval(mins => ${CUSTOMER_SEARCHES_PER_PHONE.minutes})
+        )::int as phone
+      from public.public_searches where at > now() - interval '24 hours'`;
+    if ((n?.phone ?? 0) >= CUSTOMER_SEARCHES_PER_PHONE.max) return "phone" as const;
+    if ((n?.day ?? 0) >= CUSTOMER_SEARCHES_PER_DAY) return "day" as const;
+    await tx`insert into public.public_searches (source_hash) values (${source})`;
+    return "ok" as const;
+  });
+  if (outcome === "phone") throw tooMany("That's a lot of searching. Give it a few minutes.");
+  if (outcome === "day") throw searchUnavailable();
+}
+
+/** The music as a customer's phone sees it: no queue, no names, nothing about staff. */
+export async function publicMusic(q: Db = db()): Promise<PublicMusicDTO> {
+  const [s] = await q<
+    {
+      requests_open: boolean;
+      playing: boolean;
+      now_video_id: string | null;
+      now_title: string | null;
+      now_channel: string | null;
+      searches: number;
+    }[]
+  >`
+    select requests_open,
+      coalesce(player_device_id is not null and player_seen_at > now() - make_interval(secs => ${ONLINE_S}), false)
+        and mode <> 'idle' and not paused as playing,
+      now_video_id, now_title, now_channel,
+      (select count(*)::int from public.public_searches where at > now() - interval '24 hours') as searches
+    from public.tv_state where id = 1`;
+  if (!s) return { requestsOpen: false, searchEnabled: false, nowPlaying: null };
+  return {
+    requestsOpen: s.requests_open,
+    searchEnabled: youtubeApiKey() !== null && s.searches < CUSTOMER_SEARCHES_PER_DAY,
+    nowPlaying:
+      s.playing && s.now_video_id && s.now_title ? { videoId: s.now_video_id, title: s.now_title, channel: s.now_channel } : null,
+  };
 }
 
 /** Tests only. */

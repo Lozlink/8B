@@ -29,7 +29,7 @@ export function TablesTab({ state, reload, onError }: TabProps) {
       await api.adminTable({ op: "update", id: other.id, sortOrder: table.sortOrder, reason });
     } else {
       // Sort orders collide: renumber to match the new on-screen order.
-      const next = tables.slice();
+      const next: TableDTO[] = tables.slice();
       next[idx] = other;
       next[idx + dir] = table;
       for (const [i, t] of next.entries()) {

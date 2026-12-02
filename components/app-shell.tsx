@@ -6,7 +6,7 @@ import { useSyncExternalStore, type ReactNode } from "react";
 import { BrandMark, Button } from "@/components/ui";
 import { api } from "@/lib/client/api";
 import { FloorProvider, useFloor } from "@/lib/client/floor-context";
-import { MusicProvider } from "@/lib/client/music-context";
+import { MusicProvider, useMusic } from "@/lib/client/music-context";
 import { MiniPlayer } from "@/components/player/mini-player";
 import { useAction } from "@/lib/client/use-action";
 import { APP_ORIGIN, isSiteHost } from "@/lib/site/routing";
@@ -69,6 +69,8 @@ function MovedBanner() {
 function Chrome({ children }: { children: ReactNode }) {
   const pathname = usePathname();
   const { me, unpaidCount, offline, degraded } = useFloor();
+  // Customers' song requests waiting for someone to approve or decline them.
+  const requestCount = useMusic().tv?.requests.length ?? 0;
   const { run, pending } = useAction();
 
   const switchUser = () =>
@@ -112,6 +114,14 @@ function Chrome({ children }: { children: ReactNode }) {
                       aria-label={`${unpaidCount} unpaid`}
                     >
                       {unpaidCount}
+                    </span>
+                  ) : null}
+                  {item.href === "/music" && requestCount > 0 ? (
+                    <span
+                      className="inline-flex min-w-7 items-center justify-center rounded-full bg-accent px-2 py-0.5 text-sm font-bold tabular-nums text-[#1a1305]"
+                      aria-label={`${requestCount} song ${requestCount === 1 ? "request" : "requests"} waiting`}
+                    >
+                      {requestCount}
                     </span>
                   ) : null}
                 </Link>

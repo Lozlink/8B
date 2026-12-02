@@ -14,6 +14,7 @@ import { DevicesTab } from "./devices-tab";
 import { EnquiriesTab } from "./enquiries-tab";
 import { ItemsTab } from "./items-tab";
 import { ProfitTab } from "./profit-tab";
+import { QrTab } from "./qr-tab";
 import { RatesTab } from "./rates-tab";
 import { SettingsTab } from "./settings-tab";
 import { StaffTab } from "./staff-tab";
@@ -23,6 +24,7 @@ import { TerminalTab } from "./terminal-tab";
 const TABS = [
   { id: "tables", label: "Tables" },
   { id: "enquiries", label: "Enquiries" },
+  { id: "qr", label: "QR codes" },
   { id: "rates", label: "Rate cards" },
   { id: "items", label: "Items" },
   { id: "profit", label: "Profit" },
@@ -133,6 +135,7 @@ export function AdminView() {
       <div id="admin-panel" role="tabpanel" aria-labelledby={`tab-${tab}`}>
         {tab === "tables" ? <TablesTab {...tabProps} /> : null}
         {tab === "enquiries" ? <EnquiriesTab {...tabProps} /> : null}
+        {tab === "qr" ? <QrTab {...tabProps} /> : null}
         {tab === "rates" ? <RatesTab {...tabProps} /> : null}
         {tab === "items" ? <ItemsTab {...tabProps} /> : null}
         {tab === "profit" ? <ProfitTab {...tabProps} /> : null}

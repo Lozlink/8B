@@ -519,7 +519,8 @@ export interface AdminStateDTO {
   catalog: AdminCatalogDTO;
   /** Cash payments (all time) not yet in Square, and the most recent reason one failed. */
   squareCash: { pending: number; failed: number; lastError: string | null };
-  tables: TableDTO[];
+  /** `publicToken`: what the table's printed QR code points at (`tableQrUrl` in lib/site/qr.ts). */
+  tables: (TableDTO & { publicToken: string })[];
   rateCards: AdminRateCardDTO[];
   settings: AdminSettingsDTO;
   staff: AdminStaffDTO[];
@@ -628,6 +629,23 @@ export interface TvDTO {
   };
   /** YOUTUBE_API_KEY is set, so search works. Without it, staff paste links. */
   searchEnabled: boolean;
+  /** Customers can send song requests from the QR pages (staff switch this on the Music screen). */
+  requestsOpen: boolean;
+  /** Song requests from customers waiting for staff, oldest first. Ones left over 3 hours drop off. */
+  requests: SongRequestDTO[];
+}
+
+/** A customer's song request, waiting for staff to approve (it then joins the queue) or decline. */
+export interface SongRequestDTO {
+  id: string;
+  /** ISO */
+  createdAt: string;
+  videoId: string;
+  title: string;
+  channel: string | null;
+  durationS: number | null;
+  /** The table whose QR code it came from; null for the general song request code. */
+  tableName: string | null;
 }
 
 /** GET/POST /api/tv/player: what the player iPad needs to play. */
@@ -880,4 +898,55 @@ export interface PairingCodeDTO {
   pairBy: string | null;
   status: "UNKNOWN" | "UNPAIRED" | "PAIRED" | "EXPIRED";
   deviceId: string | null;
+}
+
+// ---------------------------------------------------------------------------
+// Public: the QR code pages customers open on their phones (no sign-in). lib/site/songs-api.ts
+// calls these; lib/server/song-requests.ts and lib/server/table-page.ts answer.
+// A printed code points at a table, never at a bill, and anyone who keeps a photo of it can open
+// it later, so a table page shows the time and the amount owed and nothing else about the bill.
+// ---------------------------------------------------------------------------
+
+/** GET /api/public/table/[token] */
+export interface PublicTableDTO {
+  /** Server clock (ISO): `elapsedS` and `amountCents` are as at this moment. */
+  serverNow: string;
+  tableName: string;
+  /** null: nothing is running on this table right now. */
+  bill: {
+    /** running: the clock is going. paused. stopped: waiting to be paid. */
+    state: "running" | "paused" | "stopped";
+    /** Seconds played so far. While running, add the seconds since `serverNow`. */
+    elapsedS: number;
+    /** What's owed: table time plus anything added, less any discount. Re-fetch for a fresh figure. */
+    amountCents: number;
+  } | null;
+}
+
+/** The music, as a customer's phone sees it. */
+export interface PublicMusicDTO {
+  /** Staff are taking requests right now. */
+  requestsOpen: boolean;
+  /** Searching works right now. When false, pasting a YouTube link still does. */
+  searchEnabled: boolean;
+  /** What's playing, while an iPad is actually playing it. */
+  nowPlaying: { videoId: string; title: string; channel: string | null } | null;
+}
+
+/**
+ * waiting    — staff haven't looked at it yet.
+ * queued     — approved and in line (`ahead` tracks before it, counting the one playing).
+ * playing    — on now.
+ * played     — it played.
+ * not_played — declined, left too long, or taken off the queue before it played.
+ */
+export type PublicRequestStatus = "waiting" | "queued" | "playing" | "played" | "not_played";
+
+export interface PublicSongRequestDTO {
+  id: string;
+  videoId: string;
+  title: string;
+  channel: string | null;
+  status: PublicRequestStatus;
+  ahead: number | null;
 }

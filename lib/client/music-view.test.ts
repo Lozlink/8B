@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import type { TvDTO } from "@/lib/domain/types";
 import {
+  agoLabel,
+  requestSourceLabel,
   linkIntent,
   livePositionS,
   nowAddedByLabel,
@@ -36,6 +38,8 @@ function tv(over: Partial<TvDTO> = {}, now: Partial<NonNullable<TvDTO["now"]>> |
     house: null,
     player: { deviceId: "d1", online: true, lastSeenAt: null, deviceLabel: "Lounge TV", error: null },
     searchEnabled: true,
+    requests: [],
+    requestsOpen: true,
     ...over,
   };
 }
@@ -103,5 +107,25 @@ describe("linkIntent", () => {
   });
   it("a video inside a Mix is just a video", () => {
     expect(linkIntent("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDdQw4w9WgXcQ").kind).toBe("video");
+  });
+});
+
+describe("agoLabel", () => {
+  const at = (msAgo: number) => new Date(T0 - msAgo).toISOString();
+  it("reads naturally", () => {
+    expect(agoLabel(at(10_000), T0)).toBe("just now");
+    expect(agoLabel(at(2 * 60_000 + 5_000), T0)).toBe("2 min ago");
+    expect(agoLabel(at(90 * 60_000), T0)).toBe("1 hr ago");
+    expect(agoLabel(at(25 * 3_600_000), T0)).toBe("1 day ago");
+    expect(agoLabel(at(-5_000), T0)).toBe("just now");
+    expect(agoLabel("nope", T0)).toBe("");
+  });
+});
+
+describe("requestSourceLabel", () => {
+  it("names the table or says none", () => {
+    expect(requestSourceLabel(null)).toBe("No table");
+    expect(requestSourceLabel("3")).toBe("Table 3");
+    expect(requestSourceLabel("Table 3")).toBe("Table 3");
   });
 });

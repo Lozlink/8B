@@ -468,6 +468,8 @@ export const api = {
    */
   adminRetrySquareCash: () => post<{ pending: number; failed: number; lastError: string | null }>("/api/admin/square-cash", { op: "retry" }),
 
+  /** A new QR code for the table: its printed code stops working. Reprint it from Admin → QR codes. */
+  adminNewTableQr: (id: string, reason: string) => post<{ ok: true }>("/api/admin/tables", { op: "new-qr", id, reason }),
   adminRevokeDevice: (id: string, reason: string) => post<{ ok: true }>("/api/admin/devices", { op: "revoke", id, reason }),
 
   /** Production only — Square's sandbox can't pair a real Terminal. Poll pairStatus every 3 s until PAIRED/EXPIRED. */
@@ -484,6 +486,11 @@ export const api = {
   tvClaimPlayer: () => post<TvDTO>("/api/tv", { op: "claim-player" }),
   /** No iPad plays the music any more (from any iPad). The queue stays as it is. */
   tvReleasePlayer: () => post<TvDTO>("/api/tv", { op: "release-player" }),
+  /** Puts a customer's request on the queue (409 if it was already decided, 404 if it's gone). */
+  tvApproveRequest: (requestId: string) => post<TvDTO>("/api/tv", { op: "approve-request", requestId }),
+  tvDeclineRequest: (requestId: string) => post<TvDTO>("/api/tv", { op: "decline-request", requestId }),
+  /** Whether customers can send requests from the QR pages. */
+  tvRequestsOpen: (open: boolean) => post<TvDTO>("/api/tv", { op: "requests-open", open }),
   /**
    * `link`: a YouTube link or a bare video id (search results pass `videoId`). `durationS` is passed
    * on from a search result; pasted links have none. A playlist-only link is a 400.

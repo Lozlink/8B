@@ -87,3 +87,23 @@ export function linkIntent(input: string): LinkIntent {
 export function queuedIds(queue: readonly TvQueueItemDTO[]): Set<string> {
   return new Set(queue.map((q) => q.videoId));
 }
+
+/** "just now", "2 min ago", "1 hr ago", "3 days ago". */
+export function agoLabel(iso: string, nowMs: number): string {
+  const t = Date.parse(iso);
+  if (!Number.isFinite(t)) return "";
+  const mins = Math.floor(Math.max(0, nowMs - t) / 60_000);
+  if (mins < 1) return "just now";
+  if (mins < 60) return `${mins} min ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs} hr ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days} ${days === 1 ? "day" : "days"} ago`;
+}
+
+/** Where a request came from. */
+export function requestSourceLabel(tableName: string | null): string {
+  const name = tableName?.trim();
+  if (!name) return "No table";
+  return /^table\b/i.test(name) ? name : `Table ${name}`;
+}
