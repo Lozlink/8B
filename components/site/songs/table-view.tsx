@@ -110,7 +110,6 @@ export function TableView({ load }: { load: TableLoad & { onRetry?: () => void }
                   <Clock data={load.data} receivedAt={load.receivedAt} big={false} />
                 </div>
               </div>
-              <p className="mt-4 text-lg text-chalk/90">{c.stoppedHint}</p>
             </>
           ) : (
             <>

@@ -664,7 +664,7 @@ async function heartbeat(device: PlayerDevice, cmd: Extract<PlayerCommand, { op:
 const searchCache = new Map<string, { at: number; results: TvTrackDTO[] }>();
 
 const searchUnavailable = () =>
-  new AppError(503, "search_unavailable", "Search is taking a breather. Paste a YouTube link instead.");
+  new AppError(503, "search_unavailable", "Search isn't available right now. Paste a YouTube link instead.");
 
 /**
  * Embeddable videos for `q`. The same search within 15 minutes is answered from memory, for staff
@@ -677,7 +677,7 @@ export async function searchTv(raw: string, customer?: { source: string }): Prom
     throw customer ? searchUnavailable() : new AppError(503, "youtube_not_configured", "Search isn't set up. Paste links from the YouTube app instead.");
   }
   const q = clean(raw, 100);
-  if (!q || q.length < 2) throw badRequest(customer ? "Type a little more." : "Type at least two letters to search.");
+  if (!q || q.length < 2) throw badRequest("Type at least two letters to search.");
   const cacheKey = q.toLowerCase();
   const hit = searchCache.get(cacheKey);
   if (hit && Date.now() - hit.at < SEARCH_TTL_MS) return hit.results;
@@ -717,7 +717,7 @@ async function spendCustomerSearch(source: string): Promise<void> {
     await tx`insert into public.public_searches (source_hash) values (${source})`;
     return "ok" as const;
   });
-  if (outcome === "phone") throw tooMany("That's a lot of searching. Give it a few minutes.");
+  if (outcome === "phone") throw tooMany("Too many searches. Try again in a few minutes.");
   if (outcome === "day") throw searchUnavailable();
 }
 

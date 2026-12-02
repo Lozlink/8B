@@ -87,8 +87,8 @@ export function cardRect(slot: number): Rect {
 export const pageCount = (cards: number): number => Math.ceil(cards / CARDS_PER_PAGE);
 
 /** The line under the code. */
-export const TABLE_COPY = "Your time, your tab, your song.";
-export const SONGS_COPY = "Pick the next song.";
+export const TABLE_COPY = "Check your time or request a song.";
+export const SONGS_COPY = "Scan to request a song.";
 export const SONGS_HEADING = "Song requests";
 
 /** Largest font size (down to `min`) at which `text` fits in `max` points. */

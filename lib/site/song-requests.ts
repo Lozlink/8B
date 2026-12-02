@@ -89,16 +89,16 @@ export function isRequested(requests: readonly PublicSongRequestDTO[], videoId: 
 export function statusLabel(status: PublicRequestStatus, ahead: number | null): string {
   switch (status) {
     case "waiting":
-      return "Waiting on the bar";
+      return "Waiting for approval";
     case "queued":
       if (ahead === null) return "In the queue";
-      return ahead <= 0 ? "Up next" : `${ahead} ahead`;
+      return ahead <= 0 ? "Up next" : `${ahead} ${ahead === 1 ? "song" : "songs"} ahead`;
     case "playing":
       return "Playing now";
     case "played":
       return "Played";
     case "not_played":
-      return "Not this time";
+      return "Not played";
   }
 }
 

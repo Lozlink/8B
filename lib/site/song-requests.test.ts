@@ -88,13 +88,14 @@ describe("stored requests", () => {
 
 describe("statuses", () => {
   it("reads naturally", () => {
-    expect(statusLabel("waiting", null)).toBe("Waiting on the bar");
+    expect(statusLabel("waiting", null)).toBe("Waiting for approval");
     expect(statusLabel("queued", 0)).toBe("Up next");
-    expect(statusLabel("queued", 3)).toBe("3 ahead");
+    expect(statusLabel("queued", 3)).toBe("3 songs ahead");
+    expect(statusLabel("queued", 1)).toBe("1 song ahead");
     expect(statusLabel("queued", null)).toBe("In the queue");
     expect(statusLabel("playing", null)).toBe("Playing now");
     expect(statusLabel("played", null)).toBe("Played");
-    expect(statusLabel("not_played", null)).toBe("Not this time");
+    expect(statusLabel("not_played", null)).toBe("Not played");
   });
   it("counts a video as requested only while it is waiting or queued", () => {
     const list = [req("a", "v1", "waiting"), req("b", "v2", "played"), req("c", "v3", "not_played")];

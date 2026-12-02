@@ -78,7 +78,7 @@ describe("table codes", () => {
   });
 
   it("an unknown or malformed code is a plain 404", async () => {
-    await expect(publicTable("nothinghere12")).rejects.toMatchObject({ status: 404, message: /isn't in use/ });
+    await expect(publicTable("nothinghere12")).rejects.toMatchObject({ status: 404, message: /no longer in use/ });
     await expect(publicTable("../../etc")).rejects.toMatchObject({ status: 404 });
   });
 
@@ -146,13 +146,13 @@ describe("sending a request", () => {
 
   it("refuses junk, playlists, unknown videos, a retired table code, and anything already lined up", async () => {
     await expect(request("hello")).rejects.toMatchObject({ status: 400, message: /YouTube link/ });
-    await expect(request("https://www.youtube.com/playlist?list=PLabcdefghijklmnop")).rejects.toMatchObject({ status: 400, message: /one song/ });
+    await expect(request("https://www.youtube.com/playlist?list=PLabcdefghijklmnop")).rejects.toMatchObject({ status: 400, message: /single video/ });
     await expect(request("zzzzzzzzzzz")).rejects.toMatchObject({ status: 400, message: /Couldn't find/ });
     await expect(request(A, { table: "nothinghere12" })).rejects.toMatchObject({ status: 404 });
     await expect(createSongRequest({ link: 42 }, PHONE)).rejects.toMatchObject({ status: 400 });
 
     await request(A);
-    await expect(request(A, { ip: OTHER_PHONE })).rejects.toMatchObject({ status: 409, message: /already lined up/ });
+    await expect(request(A, { ip: OTHER_PHONE })).rejects.toMatchObject({ status: 409, message: /already been requested/ });
     await tvCommand(staff(), { op: "add", link: C });
     await expect(request(C, { ip: OTHER_PHONE })).rejects.toMatchObject({ status: 409 });
   });
@@ -161,7 +161,7 @@ describe("sending a request", () => {
     await request(A);
     await request(B);
     await request(C);
-    await expect(request(D)).rejects.toMatchObject({ status: 429, message: /few waiting/ });
+    await expect(request(D)).rejects.toMatchObject({ status: 429, message: /3 requests waiting/ });
     // Another phone is unaffected.
     await expect(request(D, { ip: OTHER_PHONE })).resolves.toMatchObject({ status: "waiting" });
   });

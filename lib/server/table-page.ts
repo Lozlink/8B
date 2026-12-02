@@ -14,7 +14,7 @@ import { getPricingConfig, pricingSettingsOf } from "./repo";
  * else: no names, items, notes, staff or start times.
  */
 
-const codeNotInUse = () => notFound("This code isn't in use any more.");
+const codeNotInUse = () => notFound("This code is no longer in use.");
 
 interface SessionRow {
   id: string;

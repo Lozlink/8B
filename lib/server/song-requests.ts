@@ -41,7 +41,7 @@ export function customerSource(ip: string | null): string {
     .digest("hex");
 }
 
-const codeNotInUse = () => notFound("This code isn't in use any more.");
+const codeNotInUse = () => notFound("This code is no longer in use.");
 
 interface StatusRow {
   id: string;
@@ -113,11 +113,11 @@ export async function createSongRequest(body: unknown, ip: string | null): Promi
 
   const link = parseYoutubeLink(input.link);
   if (!link) throw badRequest("That doesn't look like a YouTube link.");
-  if (!link.videoId) throw badRequest("Send one song, not a whole playlist.");
+  if (!link.videoId) throw badRequest("That's a playlist link. Send a link to a single video.");
   const videoId = link.videoId;
   // Asked before any lock: YouTube can take a few seconds.
   const info = await youtube().video(videoId);
-  if (!info) throw badRequest("Couldn't find that one on YouTube.");
+  if (!info) throw badRequest("Couldn't find that video on YouTube.");
   const title = info.title.slice(0, 300);
   const channel = info.channel ? info.channel.slice(0, 200) : null;
   const durationS = input.durationS && input.durationS > 0 ? input.durationS : null;
@@ -148,11 +148,11 @@ export async function createSongRequest(body: unknown, ip: string | null): Promi
     return { id: row.id };
   });
 
-  if (outcome === "closed") throw new AppError(423, "requests_closed", "Requests are off right now.");
-  if (outcome === "lined_up") throw conflict("That one's already lined up.");
-  if (outcome === "mine_waiting") throw tooMany("You've got a few waiting already. Let those land first.");
-  if (outcome === "mine_hour") throw tooMany("That's plenty for now. Try again in a bit.");
-  if (outcome === "full") throw tooMany("The list is full right now. Try again soon.");
+  if (outcome === "closed") throw new AppError(423, "requests_closed", "Song requests are closed right now.");
+  if (outcome === "lined_up") throw conflict("That song has already been requested.");
+  if (outcome === "mine_waiting") throw tooMany(`You already have ${PER_PHONE_WAITING} requests waiting.`);
+  if (outcome === "mine_hour") throw tooMany("You've sent a lot of requests. Try again later.");
+  if (outcome === "full") throw tooMany("Too many requests are waiting. Try again soon.");
   const [row] = await statusRows([outcome.id]);
   return toPublic(row);
 }
