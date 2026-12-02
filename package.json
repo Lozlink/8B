@@ -10,7 +10,8 @@
     "typecheck": "next typegen && tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
-    "test:integration": "vitest run --config vitest.integration.config.mts"
+    "test:integration": "vitest run --config vitest.integration.config.mts",
+    "ios": "cap sync ios && cap open ios"
   },
   "dependencies": {
     "@aws-sdk/client-ses": "^3.1177.0",
@@ -29,6 +30,9 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@capacitor/cli": "^9.0.0",
+    "@capacitor/core": "^9.0.0",
+    "@capacitor/ios": "^9.0.0",
     "@dotenvx/dotenvx": "^2.38.2",
     "@electric-sql/pglite": "^0.5.16",
     "@electric-sql/pglite-socket": "^0.2.19",

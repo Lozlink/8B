@@ -6,6 +6,7 @@
  */
 
 import { api } from "@/lib/client/api";
+import { isNativeShell, postMusicState } from "@/lib/client/native-shell";
 import {
   type Loaded,
   type TvAction,
@@ -114,6 +115,7 @@ export class PlayerController {
     this.heartbeatTimer = setInterval(() => void this.heartbeat(), HEARTBEAT_MS);
     this.tickTimer = setInterval(() => this.tick(), 1000);
     void this.acquireWakeLock();
+    postMusicState({ active: true, shouldPlay: false }, { force: true });
     if (window.YT?.Player) this.createPlayer(window.YT, host);
     else this.createPlayerWhenLoaded(host);
     void this.refetch();
@@ -121,7 +123,9 @@ export class PlayerController {
 
   /** Stops the player and everything around it. Final: make a new controller to start again. */
   dispose(): void {
+    const wasStarted = this.started && !this.disposed;
     this.disposed = true;
+    if (wasStarted) postMusicState({ active: false, shouldPlay: false }, { force: true });
     clearInterval(this.heartbeatTimer);
     clearInterval(this.tickTimer);
     document.removeEventListener("visibilitychange", this.onVisible);
@@ -221,7 +225,9 @@ export class PlayerController {
   private ingest(s: TvPlayerDTO): void {
     this.state = s;
     if (this.seenSkip === null) this.seenSkip = s.skipSeq;
-    if (s.playerDeviceId !== this.deviceId) {
+    const mine = s.playerDeviceId === this.deviceId;
+    postMusicState({ active: mine, shouldPlay: mine && s.mode !== "idle" && !s.paused });
+    if (!mine) {
       // Another iPad has taken over (the server ignores us now): go quiet until we're asked again.
       if (this.loaded.kind !== "none") safe(() => this.player?.stopVideo());
       this.loaded = { kind: "none" };
@@ -454,6 +460,8 @@ export class PlayerController {
   }
 
   private async acquireWakeLock(): Promise<void> {
+    // The native wrapper keeps the screen awake itself.
+    if (isNativeShell()) return;
     if (!("wakeLock" in navigator)) return;
     try {
       this.wakeLock = await navigator.wakeLock.request("screen");

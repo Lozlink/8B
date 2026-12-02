@@ -1,10 +1,11 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import { api } from "@/lib/client/api";
 import { useFloor } from "@/lib/client/floor-context";
 import { useMusic } from "@/lib/client/music-context";
+import { isNativeShell, subscribeNativeShell } from "@/lib/client/native-shell";
 import { useAction } from "@/lib/client/use-action";
 import type { TvDTO } from "@/lib/domain/types";
 import { thumbnailUrl } from "@/lib/domain/youtube";
@@ -97,6 +98,9 @@ function HostBar({ tv, deviceId }: { tv: TvDTO; deviceId: string }) {
   const host = useRef<HTMLDivElement>(null);
   const ctl = useRef<PlayerController | null>(null);
   const [tapNeeded, setTapNeeded] = useState(false);
+  // The iPad app starts the music by itself; only Safari (or a home-screen web app) needs the tap.
+  const native = useSyncExternalStore(subscribeNativeShell, () => isNativeShell(), () => false);
+  const big = tapNeeded && !native;
 
   // One player for as long as this iPad is the one chosen.
   useEffect(() => {
@@ -118,9 +122,25 @@ function HostBar({ tv, deviceId }: { tv: TvDTO; deviceId: string }) {
   const subtitle = tapNeeded ? "Tap the video to start the music" : tv.mode === "idle" ? "Add music from the Music screen" : (tv.now?.channel ?? "Playing here");
   return (
     <Frame>
-      {/* Nothing may sit over the iframe: iOS only starts playback from a tap on the player itself. */}
-      <div className="relative aspect-video h-full shrink-0 overflow-hidden rounded-xl bg-black">
-        <div ref={host} className="absolute inset-0 [&_iframe]:size-full" />
+      {/*
+        Nothing may sit over the iframe: iOS only starts playback from a tap on the player itself.
+        When that tap is needed (Safari, after a reload), the video grows into a card above the bar
+        so it's easy to hit. Only this box's size and position change: moving the iframe to another
+        parent would reload it and restart the track. The slot keeps the bar's layout meanwhile.
+      */}
+      <div className="relative aspect-video h-full shrink-0">
+        <div
+          className={`absolute left-0 overflow-hidden rounded-xl bg-black transition-[width,height,bottom] duration-200 motion-reduce:transition-none ${
+            big ? "bottom-[calc(100%+0.75rem)] h-[180px] w-[320px] shadow-2xl shadow-black/60 ring-2 ring-warn" : "bottom-0 h-full w-full"
+          }`}
+        >
+          <div ref={host} className="absolute inset-0 [&_iframe]:size-full" />
+        </div>
+        {big ? (
+          <p className="pointer-events-none absolute bottom-[calc(100%+0.75rem+180px+0.5rem)] left-0 w-[320px] rounded-lg bg-surface/90 px-3 py-1.5 text-center text-sm font-semibold text-warn shadow-lg backdrop-blur">
+            Tap the video to start the music
+          </p>
+        ) : null}
       </div>
       <Text title={nowTitle(tv)} subtitle={subtitle} warn={tapNeeded} />
       <Controls tv={tv} />

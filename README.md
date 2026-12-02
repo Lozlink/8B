@@ -123,6 +123,17 @@ Only `DATABASE_URL`, `SESSION_SECRET` and `DEVICE_ENROL_CODE` are needed for the
 
 Home-screen apps keep cookies separate from Safari. An iPad enrolled in Safari may not be enrolled once installed.
 
+### The iPad app (the iPad that plays the music)
+
+Safari won't start YouTube with sound until someone taps the video, and it pauses the music when the iPad switches app or locks. The iPad app is the same staff app inside a native shell (Capacitor, `ios/`, `capacitor.config.ts`) that does both. It loads the live site, so deploys reach it with nothing to reinstall.
+
+1. On the Mac: `pnpm install`, then `pnpm ios`. This syncs the config and opens Xcode.
+2. In Xcode: select the **App** target → Signing & Capabilities, and choose your Apple team. A free Apple ID works, but the app stops opening after 7 days until it's run from Xcode again. A paid Apple Developer membership lasts a year and allows TestFlight.
+3. Plug in the iPad, choose it as the run destination, and press Run. The first time, trust the developer on the iPad (Settings → General → VPN & Device Management).
+4. Open the app and enrol it with the code and label, the same as a home-screen app. It has its own cookies.
+
+Rebuild only when something in `ios/` or `capacitor.config.ts` changes. `ios/App/App/MainViewController.swift` explains the background playback. Launching with `-MusicSmokeTest` (Xcode → Scheme → Arguments) plays a bare YouTube player and logs its state, to check autoplay and background playback on a device.
+
 ### Terminal
 
 1. On the Admin screen, open the Terminal tab and tap **Pair Terminal**.

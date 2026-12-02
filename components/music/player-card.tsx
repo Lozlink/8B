@@ -1,10 +1,11 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { ActionDialog } from "@/components/action-dialog";
 import { Button, Notice } from "@/components/ui";
 import { api } from "@/lib/client/api";
 import { useFloor } from "@/lib/client/floor-context";
+import { isNativeShell, subscribeNativeShell } from "@/lib/client/native-shell";
 import { playerState } from "@/lib/client/music-view";
 import { useAction } from "@/lib/client/use-action";
 import type { TvDTO } from "@/lib/domain/types";
@@ -13,6 +14,8 @@ export function PlayerCard({ tv, onTv }: { tv: TvDTO; onTv: (tv: TvDTO) => void 
   const { me } = useFloor();
   const { run, pending } = useAction();
   const [confirmMove, setConfirmMove] = useState(false);
+  // Read after mount: false on the server and during hydration.
+  const native = useSyncExternalStore(subscribeNativeShell, () => isNativeShell(), () => false);
   const state = playerState(tv, me?.device.id ?? null);
 
   const claim = () => void run(() => api.tvClaimPlayer(), { refetch: false }).then((r) => r && onTv(r));
@@ -42,7 +45,7 @@ export function PlayerCard({ tv, onTv }: { tv: TvDTO; onTv: (tv: TvDTO) => void 
             To hear it on the Sonos: swipe down from the top-right corner, tap AirPlay and pick the room.
           </p>
           <p className="text-sm text-muted">
-            Keep this app open with the screen on. The music pauses while you&apos;re in another app.
+            {native ? "Keep this app open." : "Keep this app open with the screen on. The music pauses while you\u2019re in another app."}
           </p>
           <div>
             <Button disabled={pending} onClick={release}>

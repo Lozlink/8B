@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en-AU">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>8 Ball Lounge</title>
+    <style>
+      html, body { height: 100%; margin: 0; background: #0a0a0a; color: #f4efe6; font: 18px/1.5 -apple-system, system-ui, sans-serif; }
+      main { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; padding: 32px; text-align: center; box-sizing: border-box; }
+      h1 { font-size: 28px; margin: 0; }
+      p { margin: 0; color: #a8a29e; max-width: 28rem; }
+      button { margin-top: 8px; min-height: 52px; padding: 0 28px; border: 0; border-radius: 14px; background: #f47b20; color: #1a1305; font: 600 18px -apple-system, system-ui, sans-serif; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Can't reach the app</h1>
+      <p>Check the iPad's Wi-Fi. This screen tries again by itself.</p>
+      <button type="button" onclick="retry()">Try again</button>
+    </main>
+    <script>
+      function retry() { location.href = "https://app.8balllounge.com.au/"; }
+      setInterval(function () { if (navigator.onLine) retry(); }, 15000);
+    </script>
+  </body>
+</html>
