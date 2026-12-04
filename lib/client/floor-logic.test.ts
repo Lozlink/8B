@@ -20,6 +20,8 @@ const floor = (over: Partial<FloorDTO> = {}): FloorDTO => ({
   products: [],
   discounts: [],
   drawer: { businessDate: "2026-11-18", opened: true, suggestedFloatCents: 20000 },
+  loyalty: { on: false, visits: 10, minMinutes: 60, rewardName: "Free hour", rewardCents: 2500 },
+  compHolds: [],
   ...over,
 });
 

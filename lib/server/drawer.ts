@@ -3,7 +3,7 @@ import { currentBusinessDate, formatYMD, ymdFromText } from "@/lib/domain/busine
 import type { CashMovementDTO, CashMovementKind, DayOpenDTO, FloorDrawerDTO } from "@/lib/domain/types";
 import { audit } from "./audit";
 import type { Actor, Manager } from "./auth";
-import { db, withTx, type Db } from "./db";
+import { db, withTx, type Db, type Tx } from "./db";
 import { AppError, badRequest, conflict, notFound } from "./errors";
 import { getSettings, type Settings } from "./repo";
 
@@ -264,10 +264,23 @@ export interface MovementInput {
   kind: CashMovementKind;
   amountCents: number;
   reason: string;
+  /** A comp prize (comps.ts): written to cash_movements.comp_id/comp_player_id/comp_place. A paid out only. */
+  comp?: { compId: string; playerId: string; place: number };
 }
 
 /** Cash paid into or out of the drawer now. Any staff member, with a reason. */
 export async function recordMovement(actor: Actor, input: MovementInput): Promise<{ movement: CashMovementDTO }> {
+  await withTx((tx) => writeMovement(tx, actor, input));
+  const row = await moveRow(db(), input.id);
+  if (!row) throw new Error(`cash movement ${input.id} was written but can't be read back`);
+  return { movement: moveDTO(row) };
+}
+
+/**
+ * recordMovement's work, in the caller's transaction (comps.ts pays a prize with the comp locked).
+ * `created` is false when the same entry was sent before and nothing new was written.
+ */
+export async function writeMovement(tx: Tx, actor: Actor, input: MovementInput): Promise<{ created: boolean }> {
   const { id, kind, amountCents } = input;
   if (kind !== "in" && kind !== "out") throw badRequest("Say whether the cash went in or out.");
   if (!Number.isInteger(amountCents) || amountCents < 5 || amountCents > MOVE_MAX_CENTS) {
@@ -277,36 +290,45 @@ export async function recordMovement(actor: Actor, input: MovementInput): Promis
   const reason = input.reason.trim();
   if (reason.length < 3) throw badRequest(kind === "in" ? "Say what the cash is for." : "Say what the cash was taken for.");
   if (reason.length > MOVE_REASON_MAX) throw badRequest(`A reason can be ${MOVE_REASON_MAX} characters at most.`);
+  if (input.comp && kind !== "out") throw badRequest("A prize is cash paid out.");
+  const comp = input.comp ?? null;
 
-  await withTx(async (tx) => {
-    const inserted = await tx<{ id: string }[]>`
-      insert into public.cash_movements (id, kind, amount_cents, reason, created_by, device_label)
-      values (${id}::uuid, ${kind}, ${amountCents}, ${reason}, ${actor.staffId}, ${actor.deviceLabel})
-      on conflict (id) do nothing
-      returning id`;
-    if (inserted.length === 0) {
-      // Sent before. The same entry again is fine; anything else under its id is a mistake.
-      const [prior] = await tx<{ kind: string; amount_cents: number; reason: string; created_by: string }[]>`
-        select kind, amount_cents, reason, created_by from public.cash_movements where id = ${id}::uuid`;
-      if (!prior || prior.kind !== kind || prior.amount_cents !== amountCents || prior.reason !== reason || prior.created_by !== actor.staffId) {
-        throw conflict("That entry was already recorded with different details. Reload and check the drawer.");
-      }
-      return;
+  const inserted = await tx<{ id: string }[]>`
+    insert into public.cash_movements (id, kind, amount_cents, reason, created_by, device_label, comp_id, comp_player_id, comp_place)
+    values (${id}::uuid, ${kind}, ${amountCents}, ${reason}, ${actor.staffId}, ${actor.deviceLabel},
+            ${comp?.compId ?? null}, ${comp?.playerId ?? null}, ${comp?.place ?? null})
+    on conflict (id) do nothing
+    returning id`;
+  if (inserted.length === 0) {
+    // Sent before. The same entry again is fine; anything else under its id is a mistake.
+    const [prior] = await tx<
+      { kind: string; amount_cents: number; reason: string; created_by: string; comp_id: string | null; comp_player_id: string | null; comp_place: number | null }[]
+    >`
+      select kind, amount_cents, reason, created_by, comp_id, comp_player_id, comp_place from public.cash_movements where id = ${id}::uuid`;
+    if (
+      !prior ||
+      prior.kind !== kind ||
+      prior.amount_cents !== amountCents ||
+      prior.reason !== reason ||
+      prior.created_by !== actor.staffId ||
+      prior.comp_id !== (comp?.compId ?? null) ||
+      prior.comp_player_id !== (comp?.playerId ?? null) ||
+      prior.comp_place !== (comp?.place ?? null)
+    ) {
+      throw conflict("That entry was already recorded with different details. Reload and check the drawer.");
     }
-    await audit(tx, {
-      actorStaffId: actor.staffId,
-      deviceLabel: actor.deviceLabel,
-      action: kind === "in" ? "drawer.paid_in" : "drawer.paid_out",
-      entity: "cash_movement",
-      entityId: id,
-      after: { kind, amount_cents: amountCents },
-      reason,
-    });
+    return { created: false };
+  }
+  await audit(tx, {
+    actorStaffId: actor.staffId,
+    deviceLabel: actor.deviceLabel,
+    action: kind === "in" ? "drawer.paid_in" : "drawer.paid_out",
+    entity: "cash_movement",
+    entityId: id,
+    after: { kind, amount_cents: amountCents, comp_id: comp?.compId, comp_player_id: comp?.playerId, comp_place: comp?.place },
+    reason,
   });
-
-  const row = await moveRow(db(), id);
-  if (!row) throw new Error(`cash movement ${id} was written but can't be read back`);
-  return { movement: moveDTO(row) };
+  return { created: true };
 }
 
 /** A manager (PIN checked by the route) voids a paid in or out. It stays on record and stops counting. */

@@ -18,6 +18,8 @@ export const ATTENTION_ACTIONS = [
   // A refund Square refused (nothing went back), and one nobody can confirm either way.
   "refund.failed",
   "refund.unconfirmed",
+  // A bill was paid or reversed but its member's visits couldn't be updated.
+  "loyalty.failed",
 ] as const;
 
 /** Written when a manager marks an attention entry as checked. `entity_id` is that entry's id. */

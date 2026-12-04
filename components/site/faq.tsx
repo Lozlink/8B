@@ -1,5 +1,7 @@
+import { Suspense } from "react";
 import { Container } from "./container";
-import { SiteLink } from "./site-link";
+import { FaqEntry } from "./faq-entry";
+import { LoyaltyFaqEntry } from "./loyalty-faq";
 import { faqItems, site } from "@/lib/site/content";
 
 export function Faq() {
@@ -11,29 +13,12 @@ export function Faq() {
         </h2>
         <div>
           {faqItems.map((f, i) => (
-            <details key={f.question} open={i === 0} className="border-b border-line">
-              <summary className="flex min-h-16 items-center justify-between gap-6 py-4 text-xl font-semibold text-chalk">
-                {f.question}
-                <span aria-hidden="true" className="faq-mark text-3xl font-normal leading-none text-brand transition-[rotate] duration-150">
-                  +
-                </span>
-              </summary>
-              <p className="max-w-xl pb-6 text-lg leading-relaxed text-muted">
-                {f.answer}
-                {f.link ? (
-                  <>
-                    {" "}
-                    <SiteLink
-                      href={f.link.href}
-                      className="rounded-sm text-chalk underline decoration-chalk/30 decoration-2 underline-offset-[5px] hover:decoration-brand"
-                    >
-                      {f.link.label}
-                    </SiteLink>
-                  </>
-                ) : null}
-              </p>
-            </details>
+            <FaqEntry key={f.question} item={f} open={i === 0} />
           ))}
+          {/* The one answer that depends on settings: read per request, last so nothing shifts under it. */}
+          <Suspense fallback={null}>
+            <LoyaltyFaqEntry />
+          </Suspense>
         </div>
       </Container>
     </section>

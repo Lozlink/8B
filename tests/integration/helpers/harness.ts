@@ -47,6 +47,7 @@ export const TV_SQL = read("20261201000000_tv.sql");
 export const DRAWER_SQL = read("20261201000100_drawer.sql");
 export const TV_PLAYER_SQL = read("20261201000200_tv_player.sql");
 export const SONG_REQUESTS_SQL = read("20261202000000_song_requests.sql");
+export const LOYALTY_COMPS_SQL = read("20261205000000_loyalty_and_comps.sql");
 
 /** What Supabase provides out of the box. There is deliberately no `realtime` schema. */
 export const PRELUDE_SQL = `
@@ -114,6 +115,7 @@ export async function bootHarness(): Promise<Harness> {
   await pg.exec(`begin;\n${DRAWER_SQL}\ncommit;`);
   await pg.exec(`begin;\n${TV_PLAYER_SQL}\ncommit;`);
   await pg.exec(`begin;\n${SONG_REQUESTS_SQL}\ncommit;`);
+  await pg.exec(`begin;\n${LOYALTY_COMPS_SQL}\ncommit;`);
 
   const server = new PGLiteSocketServer({ db: pg, port: 0, host: "127.0.0.1" });
   await server.start();

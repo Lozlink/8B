@@ -150,6 +150,22 @@ export interface SessionRow {
   /** Who the bill belongs to, as staff typed it. */
   customer_name: string | null;
   note: string | null;
+  /** The loyalty member the bill belongs to, and who put them on it. Set together. */
+  loyalty_member_id: string | null;
+  loyalty_attached_by: string | null;
+  /** The bill's discount is the member's reward: a hold on it until the bill is paid. */
+  loyalty_reward: boolean;
+  /** What paying the bill did for the member. Null until paid, and when loyalty was off. */
+  loyalty_outcome: "visit" | "redeemed" | "already_counted" | "too_short" | null;
+}
+
+/** The comp holding this table right now, if one is (comp_tables). A held table can't take a bill. */
+export async function heldForComp(q: Db, tableId: string): Promise<{ compId: string; compName: string } | null> {
+  const [h] = await q<{ comp_id: string; comp_name: string }[]>`
+    select h.comp_id, c.name as comp_name
+    from public.comp_tables h join public.comps c on c.id = h.comp_id
+    where h.table_id = ${tableId} and h.released_at is null`;
+  return h ? { compId: h.comp_id, compName: h.comp_name } : null;
 }
 
 export interface IntervalRow {

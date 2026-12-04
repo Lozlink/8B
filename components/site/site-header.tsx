@@ -25,6 +25,10 @@ export function SiteHeader() {
           <SiteLink href="/functions" className={`inline-block ${textLink}`}>
             {site.functions.navLabel}
           </SiteLink>
+          {/* No room next to Functions on a phone: it's in the footer there. */}
+          <SiteLink href="/comps" className={`hidden sm:inline-block ${textLink}`}>
+            {site.comps.navLabel}
+          </SiteLink>
           {/* On a phone it's in the footer and the Find us block instead. */}
           <SiteLink href="/contact" className={`hidden sm:inline-block ${textLink}`}>
             {site.contact.navLabel}

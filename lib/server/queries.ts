@@ -13,6 +13,7 @@ import type {
   SessionDetailDTO,
   SessionDTO,
   SessionItemDTO,
+  SessionLoyaltyDTO,
   SettledMethod,
   SquareCashDTO,
   SquareCashState,
@@ -32,6 +33,8 @@ import { NO_REFUND_FACTS, loadRefundFacts } from "./payment-ref";
 import { listRefunds, outstandingRefunds, summaryRefunds } from "./refunds";
 import { heldStock } from "./stock";
 import { floorDrawer } from "./drawer";
+import { floorCompHolds } from "./comps";
+import { getLoyaltySettings, loadSessionLoyalty } from "./loyalty";
 import {
   COUNTER_LABEL,
   DISCARD_REASON,
@@ -233,6 +236,9 @@ async function loadSessions(q: Db, where: postgres.Fragment): Promise<SessionDTO
   // What has been refunded on each paid bill, what still can be, and whether its receipt can be
   // printed. No query at all unless one of the bills is paid (the floor and the Unpaid list never are).
   const refundFacts = await loadRefundFacts(q, rows);
+  // The loyalty member on each bill that has one. No query unless one does.
+  const memberRows = rows.filter((r) => r.loyalty_member_id);
+  const loyaltyBySession = memberRows.length ? await loadSessionLoyalty(q, memberRows) : new Map<string, SessionLoyaltyDTO>();
 
   const partsByParent = new Map<string, PartDTO[]>();
   for (const p of parts) {
@@ -302,12 +308,13 @@ async function loadSessions(q: Db, where: postgres.Fragment): Promise<SessionDTO
     note: r.note,
     intervals: bySession.get(r.id) ?? [],
     checkout: r.square_checkout_id ? checkoutById.get(r.square_checkout_id) ?? null : null,
+    loyalty: loyaltyBySession.get(r.id) ?? null,
   }));
 }
 
 export async function getFloor(): Promise<FloorDTO> {
   const q = db();
-  const [tables, sessions, [unpaid], { settings, rateCards }, products, discounts, held, drawer] = await Promise.all([
+  const [tables, sessions, [unpaid], { settings, rateCards }, products, discounts, held, drawer, loyalty, compHolds] = await Promise.all([
     q<{ id: string; name: string; sort_order: number; active: boolean }[]>`
       select id, name, sort_order, active from public.tables
       where active or id in (select current_table_id from public.sessions where current_table_id is not null)
@@ -338,6 +345,9 @@ export async function getFloor(): Promise<FloorDTO> {
     heldStock(q),
     // Whether the float has been counted today: the floor asks for it until it has.
     floorDrawer(q),
+    getLoyaltySettings(q),
+    // Tables held for a comp, and the match on each.
+    floorCompHolds(q),
   ]);
   return {
     serverTime: new Date().toISOString(),
@@ -351,6 +361,8 @@ export async function getFloor(): Promise<FloorDTO> {
     products: products.map((p) => productDTO(p, held.get(p.id) ?? 0)),
     discounts: discounts.map(discountDTO),
     drawer,
+    loyalty,
+    compHolds,
   };
 }
 

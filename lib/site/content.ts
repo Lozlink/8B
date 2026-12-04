@@ -64,8 +64,17 @@ export type SiteContent = {
     /** In the Find us block on the home page, under the phone and email. */
     findUsLink: string;
   };
+  /** The /comps page (app/site/comps). The labels on the comps pages are in `compCopy` below. */
+  comps: {
+    navLabel: string;
+    meta: { title: string; description: string };
+    heading: string;
+    lead: string;
+  };
   faqHeading: string;
   meta: { title: string; description: string; ogAlt: string };
+  /** The venue's time zone (IANA). Comp days and times on the site are shown in it. */
+  timeZone: string;
 
   // Not known yet. Fill in to switch the matching block on.
   /** Opening hours. Adds an Hours block and opening hours to the search-engine data. */
@@ -165,6 +174,15 @@ export const site: SiteContent = {
     sentLead: "We'll be in touch.",
     privacy: "We only use this to get back to you.",
   },
+  comps: {
+    navLabel: "Comps",
+    meta: {
+      title: "Pool Comps in Fairfield | 8 Ball Lounge",
+      description: "Knockout pool comps at 8 Ball Lounge on Court Rd, Fairfield. See what's coming up and who won the last one.",
+    },
+    heading: "Winner stays on.",
+    lead: "Put your name down at the counter on the night.",
+  },
   faqHeading: "Before you ask",
   meta: {
     title: "Pool Hall in Fairfield, Sydney | 8 Ball Lounge",
@@ -172,6 +190,7 @@ export const site: SiteContent = {
       "A pool hall in Fairfield, Western Sydney. Seven pool tables at $25 an hour for the whole table, however many of you are playing. Open 11 am till midnight, every day.",
     ogAlt: "8 Ball Lounge, pool tables in Fairfield",
   },
+  timeZone: "Australia/Sydney",
 
   hours: [ {
     label: "Monday to Sunday",
@@ -269,3 +288,69 @@ export const faqItems: FaqItem[] = [
   ...(site.parking ? [{ question: "Is there parking?", answer: site.parking }] : []),
   ...(site.ageRules ? [{ question: "Is there an age limit?", answer: site.ageRules }] : []),
 ];
+
+/** "Free hour" → "a free hour", "Extra hour" → "an extra hour", "$10 off" → "$10 off". */
+export function rewardPhrase(name: string): string {
+  const n = name.trim();
+  if (!/^[A-Za-z]/.test(n)) return n;
+  // "Free hour" reads as a phrase; "BYO cue" keeps its capitals.
+  const words = /^[A-Z][a-z]/.test(n) ? n[0].toLowerCase() + n.slice(1) : n;
+  return `${/^([aeio]|u(?!ni)|hour)/i.test(words) ? "an" : "a"} ${words}`;
+}
+
+/**
+ * The loyalty answer in the FAQ, built from the reward as it is set up now (Admin → Loyalty) so the
+ * page can't promise something else. Null while loyalty is off. The home page reads the settings
+ * when it is requested (components/site/loyalty-faq.tsx); everything else in the FAQ is fixed.
+ */
+export function loyaltyFaqItem(settings: { on: boolean; visits: number; rewardName: string }): FaqItem | null {
+  if (!settings.on || settings.visits < 1 || !settings.rewardName.trim()) return null;
+  return {
+    question: "Do regulars get anything?",
+    answer: `Every ${settings.visits} visits earns you ${rewardPhrase(settings.rewardName)}. Give us your mobile number at the counter.`,
+  };
+}
+
+/** The labels on the comps pages. Plain on purpose: they're read mid-game on a phone. */
+export const compCopy = {
+  upcomingHeading: "Coming up",
+  resultsHeading: "Results",
+  none: "No comps listed.",
+  loading: "Loading",
+  loadFailed: "Couldn't load the comps. Refresh the page to try again.",
+  onNow: "On now",
+  finished: "Finished",
+  seeDraw: "See the draw",
+  winner: "Winner",
+  formats: { single: "Single elimination", double: "Double elimination" },
+  freeEntry: "Free entry",
+  entry: (price: string) => `${price} entry`,
+  playersIn: (n: number) => (n === 1 ? "1 player in" : `${n} players in`),
+  raceTo: (raceTo: number, finalRaceTo: number) =>
+    raceTo === finalRaceTo ? `Race to ${raceTo}` : `Race to ${raceTo}, final race to ${finalRaceTo}`,
+  roundRace: (raceTo: number) => `Race to ${raceTo}`,
+  /** A comp's own page. */
+  pageTitle: (name: string) => `${name} | Pool Comp at ${site.name}`,
+  allComps: "All comps",
+  players: "Players",
+  noPlayers: "No names down yet.",
+  playingNow: "Playing now",
+  /** The bracket's heading in single elimination; double elimination has the three below. */
+  draw: "Draw",
+  sections: { W: "Winners' bracket", L: "Losers' bracket", GF: "Grand final" },
+  /** The links to those three at the top of a double-elimination draw: short, to fit one line on a phone. */
+  jump: { W: "Winners", L: "Losers", GF: "Grand final" },
+  /** Between the two names of a match. */
+  versus: "v",
+  onTable: (tableName: string) => `On ${tableName}`,
+  walkover: "w/o",
+  walkoverSpoken: "walkover",
+  /** Read out after the winner's name; not shown. */
+  wonSpoken: "won",
+  unknownSide: "To be decided",
+  notFoundHeading: "That comp is not here",
+  notFoundLead: "The link may be old or mistyped.",
+  errorHeading: "Couldn't load this comp",
+  errorLead: "Something went wrong on our end.",
+  retry: "Try again",
+} as const;

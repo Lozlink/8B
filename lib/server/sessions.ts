@@ -12,6 +12,7 @@ import type { Actor, Manager } from "./auth";
 import { audit } from "./audit";
 import { db, withTx, type Db, type Tx } from "./db";
 import { squareEnv } from "./env";
+import { loyaltyOnPaid, loyaltyOnReverse } from "./loyalty";
 import { enqueueCashRecord, markCashReversed } from "./square-cash";
 import { isKeyReused, isSquareRejection, squareStatus } from "./square-errors";
 import { badRequest, conflict, forbidden, notFound, AppError } from "./errors";
@@ -28,6 +29,7 @@ import {
   getLiveItems,
   getPricingConfig,
   getSettings,
+  heldForComp,
   lockSession,
   pricingSettingsOf,
   tableNames,
@@ -90,7 +92,12 @@ async function closeOpenInterval(tx: Tx, sessionId: string, at: Date): Promise<I
   return row ?? null;
 }
 
-async function lockFreeTable(tx: Tx, tableId: string): Promise<{ id: string; name: string }> {
+/**
+ * Locks a table's row and makes sure it can take something new: it exists, is in service, has no
+ * bill on it and isn't held for a comp. Starting a table, moving a bill onto one and holding one
+ * for a comp (comps.ts) all come through here, so the row lock makes them take turns.
+ */
+export async function lockFreeTable(tx: Tx, tableId: string): Promise<{ id: string; name: string }> {
   if (!UUID_RE.test(tableId)) throw notFound("Table not found.");
   const [t] = await tx<{ id: string; name: string; active: boolean }[]>`
     select id, name, active from public.tables where id = ${tableId} for update`;
@@ -98,6 +105,8 @@ async function lockFreeTable(tx: Tx, tableId: string): Promise<{ id: string; nam
   if (!t.active) throw conflict(`${t.name} is out of service.`);
   const [busy] = await tx<{ id: string }[]>`select id from public.sessions where current_table_id = ${tableId}`;
   if (busy) throw conflict(`${t.name} already has a session.`);
+  const held = await heldForComp(tx, tableId);
+  if (held) throw conflict(`${t.name} is held for ${held.compName}. Release it from the comp first.`);
   return { id: t.id, name: t.name };
 }
 
@@ -695,6 +704,8 @@ async function applyCheckoutState(
         settled_cents: row.amount_cents,
       },
     });
+    // The member's visit, or the reward on the bill. Never stops the payment (see loyalty.ts).
+    await loyaltyOnPaid(tx, s, now);
     if (row.amount_cents !== s.total_cents) {
       // The money was taken, so the bill is settled — but for a different amount. This is an older
       // card request (one the app never recorded, or one that completed after being cancelled)
@@ -1404,6 +1415,8 @@ interface NewLine {
   taxed: boolean;
   /** What one unit costs the venue (ex GST) right now. Null = unknown, and always for a custom charge. */
   unitCostCents: number | null;
+  /** A comp entry fee: the player it is for (session_items.comp_player_id). */
+  compPlayerId?: string | null;
 }
 
 /** Puts one line on a bill and brings the bill's sums into line. Caller holds the lock and has checked the status. */
@@ -1418,9 +1431,10 @@ async function putLineOnBill(tx: Tx, s: SessionRow, actor: Actor, line: NewLine)
   if (itemsCents > MAX_ITEMS_CENTS) throw conflict("That's more than one bill can hold.");
 
   const [item] = await tx<{ id: string }[]>`
-    insert into public.session_items (session_id, kind, product_id, name, unit_cents, quantity, taxed, added_by, unit_cost_cents)
+    insert into public.session_items
+      (session_id, kind, product_id, name, unit_cents, quantity, taxed, added_by, unit_cost_cents, comp_player_id)
     values (${s.id}, ${line.kind}, ${line.productId}, ${line.name}, ${line.unitCents}, ${line.quantity}, ${line.taxed}, ${actor.staffId},
-            ${line.unitCostCents})
+            ${line.unitCostCents}, ${line.compPlayerId ?? null})
     returning id`;
   // A bill that is already totalled moves with it (and a percentage discount with that), and skips
   // an attempt number so the new amount can never reuse an idempotency key Square has seen.
@@ -1440,6 +1454,7 @@ async function putLineOnBill(tx: Tx, s: SessionRow, actor: Actor, line: NewLine)
       unit_cents: line.unitCents,
       quantity: line.quantity,
       taxed: line.taxed,
+      comp_player_id: line.compPlayerId ?? undefined,
       items_cents: itemsCents,
       total_cents: bill ? bill.totalCents : s.total_cents,
       discount_cents: s.discount_kind ? (bill?.discountCents ?? 0) : undefined,
@@ -1564,8 +1579,21 @@ async function resolveDiscount(tx: Tx, choice: DiscountChoice, manager: Manager 
 const discountView = (s: Pick<SessionRow, "discount_id" | "discount_name" | "discount_kind" | "discount_value">) =>
   s.discount_kind ? { id: s.discount_id, name: s.discount_name, kind: s.discount_kind, value: s.discount_value } : null;
 
-/** What putting a discount on, or taking it off, needs first. */
-async function requireDiscountable(tx: Tx, s: SessionRow): Promise<void> {
+/**
+ * A sale carrying comp entry fees is never discounted or split. A fee counts as paid, and goes
+ * into the prize pool at its full price, when its line sits on a paid bill (comps.ts): a discount
+ * or a split-off share would leave the bill "paid" with less than the fees collected. A player is
+ * let in for nothing with the comp's own Waive, and players who pay separately get a sale each.
+ */
+async function hasCompEntryFees(tx: Tx, sessionId: string): Promise<boolean> {
+  const [line] = await tx<{ id: string }[]>`
+    select id from public.session_items
+    where session_id = ${sessionId} and comp_player_id is not null and removed_at is null limit 1`;
+  return !!line;
+}
+
+/** What putting a discount on, or taking it off, needs first. Also used for a member's reward (loyalty-bills.ts). */
+export async function requireDiscountable(tx: Tx, s: SessionRow): Promise<void> {
   if (s.kind === "part") throw conflict("A share of a split bill can't be discounted. Merge it back and discount the bill it came from.");
   if (s.split_off_cents > 0) {
     // Say what staff can actually do about it. Unpaid parts can be merged back; one that has been
@@ -1589,12 +1617,17 @@ export async function setDiscount(actor: Actor, manager: Manager | null, id: str
     const s = await mustLock(tx, id);
     assertCan(s.status, "set_discount");
     await requireDiscountable(tx, s);
+    if (await hasCompEntryFees(tx, id)) {
+      throw conflict("This sale has comp entry fees on it, so it can't be discounted. To let a player in for nothing, waive their fee from the comp.");
+    }
     const d = await resolveDiscount(tx, choice, manager);
 
+    // `loyalty_reward = false`: replacing a member's reward with an ordinary discount gives the reward back.
     await tx`
       update public.sessions set
         discount_id = ${d.id}, discount_name = ${d.name}, discount_kind = ${d.kind}, discount_value = ${d.value},
-        discount_by = ${actor.staffId}, discount_approved_by = ${d.approvedBy}
+        discount_by = ${actor.staffId}, discount_approved_by = ${d.approvedBy},
+        loyalty_reward = false
       where id = ${id}`;
     const next: SessionRow = {
       ...s,
@@ -1604,6 +1637,7 @@ export async function setDiscount(actor: Actor, manager: Manager | null, id: str
       discount_value: d.value,
       discount_by: actor.staffId,
       discount_approved_by: d.approvedBy,
+      loyalty_reward: false,
     };
     // While the session runs there is no total yet: the discount is worked out when it stops.
     const bill = s.status === "awaiting_payment" ? await repriceBill(tx, next, actor, { changed: true }) : null;
@@ -1626,10 +1660,12 @@ export async function removeDiscount(actor: Actor, id: string): Promise<void> {
     await requireDiscountable(tx, s);
     if (!s.discount_kind) throw conflict("There's no discount on this bill.");
 
+    // `loyalty_reward = false`: if it was a member's reward, taking it off gives the reward back.
     await tx`
       update public.sessions set
         discount_id = null, discount_name = null, discount_kind = null, discount_value = null,
-        discount_by = null, discount_approved_by = null, discount_cents = 0
+        discount_by = null, discount_approved_by = null, discount_cents = 0,
+        loyalty_reward = false
       where id = ${id}`;
     const next: SessionRow = {
       ...s,
@@ -1640,6 +1676,7 @@ export async function removeDiscount(actor: Actor, id: string): Promise<void> {
       discount_by: null,
       discount_approved_by: null,
       discount_cents: 0,
+      loyalty_reward: false,
     };
     const bill = s.status === "awaiting_payment" ? await repriceBill(tx, next, actor, { changed: true }) : null;
     await audit(tx, {
@@ -1663,21 +1700,74 @@ export async function removeDiscount(actor: Actor, id: string): Promise<void> {
  * a discount then go on it like on any other bill.
  */
 export async function openCounterSale(actor: Actor, now = new Date()): Promise<{ sessionId: string }> {
-  return withTx(async (tx) => {
-    const [s] = await tx<SessionRow[]>`
-      insert into public.sessions
-        (kind, status, current_table_id, opened_at, opened_by, closed_at, closed_by, billed_minutes, total_cents)
-      values ('counter', 'awaiting_payment', null, ${now}, ${actor.staffId}, ${now}, ${actor.staffId}, 0, 0)
-      returning *`;
-    await audit(tx, {
-      ...by(actor),
-      action: "session.counter_sale",
-      entity: "session",
-      entityId: s.id,
-      after: auditView(s),
-    });
-    return { sessionId: s.id };
+  return withTx(async (tx) => ({ sessionId: (await insertCounterSale(tx, actor, now)).id }));
+}
+
+async function insertCounterSale(tx: Tx, actor: Actor, now: Date, customerName: string | null = null): Promise<SessionRow> {
+  const [s] = await tx<SessionRow[]>`
+    insert into public.sessions
+      (kind, status, current_table_id, opened_at, opened_by, closed_at, closed_by, billed_minutes, total_cents, customer_name)
+    values ('counter', 'awaiting_payment', null, ${now}, ${actor.staffId}, ${now}, ${actor.staffId}, 0, 0, ${customerName})
+    returning *`;
+  await audit(tx, {
+    ...by(actor),
+    action: "session.counter_sale",
+    entity: "session",
+    entityId: s.id,
+    after: auditView(s),
   });
+  return s;
+}
+
+export interface CompEntryLine {
+  /** comp_players.id: the line is linked to them, and their fee is paid once this bill is. */
+  compPlayerId: string;
+  /** What the line says, e.g. "Comp entry: Sam". 1–60 characters. */
+  name: string;
+  /** Whole cents, 1c to $2,000 (a custom charge's limits). */
+  amountCents: number;
+}
+
+/**
+ * Comp entry fees: opens ONE counter sale and puts a line on it for each player, in the caller's
+ * transaction (comps.ts holds the comp's lock and has checked nobody is charged twice). The lines
+ * are custom charges (GST included, like any custom charge) that carry the player's id; the bill
+ * is then paid, split, discounted or voided like any counter sale. `customerName` names the bill
+ * (the comp's name), so it can be told apart in the Unpaid list.
+ */
+export async function openCompEntrySale(
+  tx: Tx,
+  actor: Actor,
+  lines: readonly CompEntryLine[],
+  customerName: string | null,
+  now = new Date(),
+): Promise<{ sessionId: string; itemIds: string[] }> {
+  if (lines.length === 0) throw badRequest("Choose who is paying.");
+  for (const l of lines) {
+    const name = l.name.trim();
+    if (name.length < 1 || name.length > 60) throw badRequest("An entry line's name can be 60 characters at most.");
+    if (!Number.isInteger(l.amountCents) || l.amountCents < 1 || l.amountCents > CUSTOM_ITEM_MAX_CENTS) {
+      throw badRequest("An entry fee must be between 1c and $2,000.");
+    }
+  }
+  let s = await insertCounterSale(tx, actor, now, cleanText(customerName, CUSTOMER_NAME_MAX, "A name"));
+  const itemIds: string[] = [];
+  for (const l of lines) {
+    const { itemId } = await putLineOnBill(tx, s, actor, {
+      kind: "custom",
+      productId: null,
+      name: l.name.trim(),
+      unitCents: l.amountCents,
+      quantity: 1,
+      taxed: true,
+      unitCostCents: null,
+      compPlayerId: l.compPlayerId,
+    });
+    itemIds.push(itemId);
+    // The next line is added to the bill as it now stands.
+    s = await mustLock(tx, s.id);
+  }
+  return { sessionId: s.id, itemIds };
 }
 
 /**
@@ -1753,6 +1843,9 @@ export async function splitBill(
     if (s.kind === "part") throw conflict("A share of a split bill can't be split again. Merge it back, then split the bill it came from.");
     if ((await getCheckouts(tx, id)).some((c) => isCheckoutLive(c.status))) throw conflict(CHECKOUT_LIVE_MESSAGE);
     await refuseDuringCashHandoff(tx, s);
+    if (await hasCompEntryFees(tx, id)) {
+      throw conflict("This sale has comp entry fees on it, so it can't be split. Take each player's fee on a sale of their own from the comp.");
+    }
 
     // The bill as it stands right now is what gets shared out.
     const before = await repriceBill(tx, s, actor);
@@ -1977,11 +2070,13 @@ export async function markPaid(
           .filter((r) => r !== null)
           .join(" ") || null,
     });
+    // The member's visit, or the reward on the bill. Never stops the payment (see loyalty.ts).
+    const loyalty = await loyaltyOnPaid(tx, s, now);
     const warnings = [...live.warnings];
     if (live.cancelPending) {
       warnings.push("The Terminal was still cancelling the card request. If the customer taps their card anyway, the app will flag it.");
     }
-    return { kind: "paid", method, via: "staff", amountCents: settledCents, warnings };
+    return { kind: "paid", method, via: "staff", amountCents: settledCents, ...(loyalty ? { loyalty } : {}), warnings };
   });
 }
 
@@ -2092,6 +2187,8 @@ export async function reversePaid(actor: Actor, manager: Manager, id: string, re
       where id = ${id}`;
     // A cash sale the app put (or is putting) into Square has to come back out of it.
     const squareCash = s.settled_method === "cash" ? await markCashReversed(tx, id) : null;
+    // The visit it earned, or the reward it used, goes back. Never stops the reversal (see loyalty.ts).
+    await loyaltyOnReverse(tx, s, actor, manager);
     await audit(tx, {
       ...by(actor),
       approvedByStaffId: manager.id,

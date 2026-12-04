@@ -13,6 +13,7 @@ import { AuditTab } from "./audit-tab";
 import { DevicesTab } from "./devices-tab";
 import { EnquiriesTab } from "./enquiries-tab";
 import { ItemsTab } from "./items-tab";
+import { LoyaltyTab } from "./loyalty-tab";
 import { ProfitTab } from "./profit-tab";
 import { QrTab } from "./qr-tab";
 import { RatesTab } from "./rates-tab";
@@ -28,6 +29,7 @@ const TABS = [
   { id: "rates", label: "Rate cards" },
   { id: "items", label: "Items" },
   { id: "profit", label: "Profit" },
+  { id: "loyalty", label: "Loyalty" },
   { id: "settings", label: "Settings" },
   { id: "staff", label: "Staff" },
   { id: "devices", label: "Devices" },
@@ -139,6 +141,7 @@ export function AdminView() {
         {tab === "rates" ? <RatesTab {...tabProps} /> : null}
         {tab === "items" ? <ItemsTab {...tabProps} /> : null}
         {tab === "profit" ? <ProfitTab {...tabProps} /> : null}
+        {tab === "loyalty" ? <LoyaltyTab {...tabProps} /> : null}
         {tab === "settings" ? <SettingsTab {...tabProps} /> : null}
         {tab === "staff" ? <StaffTab {...tabProps} /> : null}
         {tab === "devices" ? <DevicesTab {...tabProps} /> : null}

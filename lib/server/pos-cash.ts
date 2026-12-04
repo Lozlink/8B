@@ -14,6 +14,7 @@ import { posCashConfig, type PosCashConfig } from "./env";
 import { AppError, conflict, notFound } from "./errors";
 import { getCheckouts, getSettings, lockSession } from "./repo";
 import { billChanged, cancelLiveCheckouts, markPaid, mustLock, repriceBill, sessionNote, totalHasMoved, type BillChanged } from "./sessions";
+import { loyaltyOnPaid, paidLoyalty } from "./loyalty";
 import { adoptPosPayment, insertPosCashRecord, linkedPayments, PAYMENT_UNIQUE_INDEX } from "./square-cash";
 import { squareStatus } from "./square-errors";
 
@@ -373,6 +374,8 @@ async function settleOnce(input: SettleInput, lostRace: boolean): Promise<Settle
             ? "Cash taken in Square POS. Matched to this bill by amount and time; the sale carried no reference."
             : "Cash taken in Square POS.",
       });
+      // The member's visit, or the reward on the bill. Never stops the payment (see loyalty.ts).
+      await loyaltyOnPaid(tx, s, now);
       if (cashDueCents(billCents) !== amountCents) {
         // The bill changed after it was handed over. The cash is in, so it is settled, but for a
         // different amount: same treatment as a card payment for an older total.
@@ -613,7 +616,9 @@ export async function markPaidCheckingPos(
         source: "mark_paid",
       });
       if (out.kind === "paid") {
-        return { kind: "paid", method: "cash", via: "square_api", amountCents: h.amountCents, warnings: [] };
+        // The bill was settled inside `settle`; this only reads back what that did for its member.
+        const loyalty = await paidLoyalty(db(), id);
+        return { kind: "paid", method: "cash", via: "square_api", amountCents: h.amountCents, ...(loyalty ? { loyalty } : {}), warnings: [] };
       }
     }
   } catch (e) {

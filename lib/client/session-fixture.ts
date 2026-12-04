@@ -52,6 +52,7 @@ export function makeSession(over: Partial<SessionDTO> = {}): SessionDTO {
       { id: "i-1", tableId: "t-1", tableName: "Table 1", startedAt: "2026-11-20T09:00:00.000Z", endedAt: "2026-11-20T10:00:00.000Z" },
     ],
     checkout: null,
+    loyalty: null,
     ...over,
   };
 }

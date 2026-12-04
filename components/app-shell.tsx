@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { useSyncExternalStore, type ReactNode } from "react";
+import { Suspense, useSyncExternalStore, type ReactNode } from "react";
 import { BrandMark, Button } from "@/components/ui";
 import { api } from "@/lib/client/api";
 import { FloorProvider, useFloor } from "@/lib/client/floor-context";
@@ -15,6 +15,7 @@ const NAV = [
   { href: "/", label: "Floor" },
   { href: "/unpaid", label: "Unpaid" },
   { href: "/music", label: "Music" },
+  { href: "/comps", label: "Comps" },
   { href: "/summary", label: "Summary" },
   { href: "/admin", label: "Admin" },
 ] as const;
@@ -66,11 +67,63 @@ function MovedBanner() {
   );
 }
 
-function Chrome({ children }: { children: ReactNode }) {
-  const pathname = usePathname();
-  const { me, unpaidCount, offline, degraded } = useFloor();
+/**
+ * The main nav. `pathname` null = not known yet: the links are all there, none marked as the
+ * current page.
+ */
+function NavLinks({ pathname }: { pathname: string | null }) {
+  const { unpaidCount } = useFloor();
   // Customers' song requests waiting for someone to approve or decline them.
   const requestCount = useMusic().tv?.requests.length ?? 0;
+  return (
+    <nav aria-label="Main" className="order-3 flex w-full gap-2 overflow-x-auto sm:order-none sm:overflow-visible sm:w-auto sm:flex-1 sm:justify-center">
+      {NAV.map((item) => {
+        const active = pathname !== null && (item.href === "/" ? pathname === "/" : pathname.startsWith(item.href));
+        return (
+          <Link
+            key={item.href}
+            href={item.href}
+            aria-current={active ? "page" : undefined}
+            className={`relative flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl px-3 text-base font-semibold sm:flex-none lg:px-4 ${
+              active ? "bg-brand text-on-brand" : "bg-surface-2 text-chalk active:bg-line"
+            }`}
+          >
+            {item.label}
+            {item.href === "/unpaid" && unpaidCount > 0 ? (
+              <span
+                className="inline-flex min-w-7 items-center justify-center rounded-full bg-accent px-2 py-0.5 text-sm font-bold tabular-nums text-[#1a1305]"
+                aria-label={`${unpaidCount} unpaid`}
+              >
+                {unpaidCount}
+              </span>
+            ) : null}
+            {item.href === "/music" && requestCount > 0 ? (
+              <span
+                className="inline-flex min-w-7 items-center justify-center rounded-full bg-accent px-2 py-0.5 text-sm font-bold tabular-nums text-[#1a1305]"
+                aria-label={`${requestCount} song ${requestCount === 1 ? "request" : "requests"} waiting`}
+              >
+                {requestCount}
+              </span>
+            ) : null}
+          </Link>
+        );
+      })}
+    </nav>
+  );
+}
+
+/**
+ * The only place the shell reads the address. On a page whose address has a variable part
+ * (/comps/<id>) the pathname isn't known when the page's static shell is built, so this suspends
+ * there and the Suspense around it shows the links unmarked until it is. Everything else in the
+ * shell stays in the static shell. Pages with a fixed address are unaffected.
+ */
+function CurrentNav() {
+  return <NavLinks pathname={usePathname()} />;
+}
+
+function Chrome({ children }: { children: ReactNode }) {
+  const { me, offline, degraded } = useFloor();
   const { run, pending } = useAction();
 
   const switchUser = () =>
@@ -95,39 +148,9 @@ function Chrome({ children }: { children: ReactNode }) {
             </div>
           </div>
 
-          <nav aria-label="Main" className="order-3 flex w-full gap-2 sm:order-none sm:w-auto sm:flex-1 sm:justify-center">
-            {NAV.map((item) => {
-              const active = item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  aria-current={active ? "page" : undefined}
-                  className={`relative flex min-h-12 flex-1 items-center justify-center gap-2 rounded-xl px-4 text-base font-semibold sm:flex-none ${
-                    active ? "bg-brand text-on-brand" : "bg-surface-2 text-chalk active:bg-line"
-                  }`}
-                >
-                  {item.label}
-                  {item.href === "/unpaid" && unpaidCount > 0 ? (
-                    <span
-                      className="inline-flex min-w-7 items-center justify-center rounded-full bg-accent px-2 py-0.5 text-sm font-bold tabular-nums text-[#1a1305]"
-                      aria-label={`${unpaidCount} unpaid`}
-                    >
-                      {unpaidCount}
-                    </span>
-                  ) : null}
-                  {item.href === "/music" && requestCount > 0 ? (
-                    <span
-                      className="inline-flex min-w-7 items-center justify-center rounded-full bg-accent px-2 py-0.5 text-sm font-bold tabular-nums text-[#1a1305]"
-                      aria-label={`${requestCount} song ${requestCount === 1 ? "request" : "requests"} waiting`}
-                    >
-                      {requestCount}
-                    </span>
-                  ) : null}
-                </Link>
-              );
-            })}
-          </nav>
+          <Suspense fallback={<NavLinks pathname={null} />}>
+            <CurrentNav />
+          </Suspense>
 
           <Button className="ml-auto" onClick={switchUser} disabled={pending}>
             Switch user

@@ -27,6 +27,8 @@ supabase/          Migrations, local seed, CLI config
 docs/BRIEF.md      Owner's brief
 docs/SQUARE.md     Square behaviour, VERIFY answers, sandbox device IDs
 docs/MUSIC.md      Music: YouTube played from an iPad to the Sonos, queued from the Music screen
+lib/comps/         Bracket engine for comps: single and double elimination (pure, like lib/pricing)
+docs/BATCH4-SPEC.md  Loyalty and comps: the rules, and what to check by eye in BATCH4-VISUAL-CHECKS.md
 ```
 
 ## Local development
@@ -173,6 +175,19 @@ Rebuild only when something in `ios/` or `capacitor.config.ts` changes. `ios/App
   - **Float.** Until it's counted, the floor asks for the float (starting from the last one counted, else $200). Any staff member makes the day's first count. A recount needs a manager PIN and a reason, because lowering the float after the fact would hide a short drawer. A day that is over and was never opened has its float typed at close, as before.
   - **Paid in / paid out.** End of day → Cash drawer. Any staff member, with a reason. A mistake is voided by a manager (PIN and reason) and stays on record, struck through.
 - **End of day.** Summary → End of day. Refuses while a table is running. Staff count the drawer; the app compares it with float + cash taken − cash refunded + paid in − paid out and records the difference, with the day's figures as they stood. A day that was opened is closed against the float counted then. A close is never changed. If the day moves afterwards (a late sale, a paid out, a recounted float), the screen says so and a manager can close it again with a reason. Closing locks nothing: bills can still be taken.
+
+## Loyalty and comps
+
+- **Loyalty.** Off until it's switched on in Admin → Loyalty. A member is a mobile number and a first name, put on a table's bill from the Rewards row. A paid table bill of an hour or more counts one visit, once a day per member; ten visits make a "Free hour" ($25 off), which goes on a bill as its discount and shows in Square under that name. The numbers and the name are set in Admin. The app keeps the count itself: nothing here uses Square Loyalty.
+  - Visits are a ledger that is only ever added to. Reversing a paid bill takes its visit (or gives its reward) back with a new row.
+  - A bill that uses a reward doesn't also count a visit.
+  - If the loyalty step ever fails, the bill is still paid, and the failure is listed under "Needs attention" on the summary.
+  - A number is only ever shown as "04xx xxx 123". A member who asks to be forgotten is removed in Admin: the number is cleared and the name replaced.
+- **Comps.** Comps → New comp. Single or double elimination, 3 (or 4) to 64 players, names taken at the counter.
+  - **Entry fees** are lines on a counter sale ("Comp entry: Sam"), paid like any sale. A fee is paid when its sale is; a sale with entry fees on it can't be discounted or split. A manager can waive one.
+  - **Tables** held for a comp show "Comp" on the floor and can't be started until they're released.
+  - **Prizes** come out of the cash drawer as paid outs and never go to Square. One per player.
+  - The public site lists comps at `/comps` and shows each bracket at `/comps/<id>`, by display name only.
 
 ## Security and record-keeping
 

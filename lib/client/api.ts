@@ -17,15 +17,22 @@
  *   503 square_not_configured → Square env not set on the server; show message (use Square POS + Mark paid)
  */
 import type {
+  AdminLoyaltyDTO,
+  AdminLoyaltyMemberDTO,
   AdminStateDTO,
   AuditEntryDTO,
   CashMovementDTO,
   CashMovementKind,
+  CompDTO,
+  CompSummaryDTO,
   DayCloseDTO,
   DayCloseStateDTO,
   DayOpenDTO,
   EnquiryDTO,
   FloorDTO,
+  LoyaltyEventDTO,
+  LoyaltyMemberDTO,
+  LoyaltySettingsDTO,
   MarkPaidOutcome,
   MeDTO,
   PairingCodeDTO,
@@ -33,6 +40,7 @@ import type {
   RefundDTO,
   SessionDetailDTO,
   SessionDTO,
+  SessionLoyaltyDTO,
   SettledMethod,
   StaffRole,
   SummaryDTO,
@@ -41,6 +49,7 @@ import type {
   TvTrackDTO,
 } from "@/lib/domain/types";
 import type { CheckoutStatus } from "@/lib/domain/machine";
+import type { CompFormat, Side } from "@/lib/comps/types";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -116,6 +125,22 @@ export interface IntervalEditInput {
   id: string;
   startedAt: string; // ISO
   endedAt: string | null; // ISO; null only for the currently running interval
+}
+
+/** What a comp is set up with. `startsAt` is ISO. */
+export interface CompDetailsInput {
+  /** 1–60 characters. */
+  name: string;
+  startsAt: string;
+  format: CompFormat;
+  /** Frames to win a match, and the final (1–15). */
+  raceTo: number;
+  finalRaceTo: number;
+  /** Double elimination only; ignored for single. */
+  gfReset: boolean;
+  /** Whole cents, $0 to $1,000. 0 = free to enter. */
+  entryFeeCents: number;
+  listed: boolean;
 }
 
 export const api = {
@@ -311,6 +336,135 @@ export const api = {
     post<{ ok: true }>(`/api/sessions/${enc(id)}/reverse`, { managerPin, reason }),
   editTimes: (id: string, managerPin: string, reason: string, intervals: IntervalEditInput[]) =>
     post<{ totalCents: number | null }>(`/api/sessions/${enc(id)}/edit-times`, { managerPin, reason, intervals }),
+
+  // --- loyalty (docs/BATCH4-SPEC.md Part 1; lib/server/loyalty.ts, loyalty-bills.ts) ---------
+  // Any staff member. Every 4xx means nothing was changed. All of these answer 409 `loyalty_off`
+  // while loyalty is switched off (`FloorDTO.loyalty.on`).
+  /**
+   * Looks a mobile number up. `phone` as typed: "0412 345 678", "+61412345678"… POST, so the
+   * number is never in a URL. 400 if it isn't an Australian mobile. `member` null = nobody has
+   * joined with it: ask for a first name and attach with `{ phone, name }`.
+   */
+  loyaltyLookup: (phone: string) => post<{ member: LoyaltyMemberDTO | null }>("/api/loyalty/lookup", { phone }),
+  /**
+   * Puts a member on a table's bill (running, paused or awaiting payment), replacing any member
+   * already there (and giving back that member's reward if it was on the bill).
+   *   { memberId }     — a member `loyaltyLookup` found
+   *   { phone, name }  — joins a new member (first name, 1–40 characters) and attaches them. If the
+   *                      number has joined since the lookup, that member is attached instead.
+   * If the bill has no customer name, the member's name becomes it.
+   * 409 on a counter sale or a share of a split bill, and once the bill is paid or void.
+   */
+  loyaltyAttach: (id: string, who: { memberId: string } | { phone: string; name: string }) =>
+    post<{ loyalty: SessionLoyaltyDTO }>(`/api/sessions/${enc(id)}/loyalty`, { op: "attach", ...who }),
+  /** Takes the member off an unpaid bill. If their reward was on it, the discount comes off too. */
+  loyaltyDetach: (id: string) => post<{ ok: true }>(`/api/sessions/${enc(id)}/loyalty`, { op: "detach" }),
+  /**
+   * Puts the member's reward on the bill as its discount (an amount, named after the reward). No
+   * manager needed. Same rules as `setDiscount`: 409 if a card request is live, during a Square
+   * POS cash hand-off, or once the bill has shares split off it.
+   *   409 `discount_present`  — the bill already has a discount and `replaceDiscount` wasn't true.
+   *                             `detail.name` is its name: confirm, then send again with it true.
+   *   409 `reward_not_ready`  — not enough visits, or the reward is already on another unpaid bill
+   *                             (the message says which).
+   * Take it off again with `removeDiscount`: the reward goes back to the member.
+   */
+  loyaltyUseReward: (id: string, replaceDiscount = false) =>
+    post<{ loyalty: SessionLoyaltyDTO }>(`/api/sessions/${enc(id)}/loyalty`, { op: "use-reward", replaceDiscount }),
+
+  // --- comps (docs/BATCH4-SPEC.md Part 2; lib/server/comps.ts) ------------------------------
+  // Any staff member unless it says manager. Every POST to a comp answers with the whole fresh
+  // CompDTO, so the screen can show it straight away. Errors: 400 bad input, 404 not_found,
+  // 409 conflict (the message says why; refetch).
+  /** Comps that aren't over (soonest first), then the last 20 that are (newest first). */
+  comps: () => get<{ comps: CompSummaryDTO[] }>("/api/comps"),
+  comp: (id: string) => get<CompDTO>(`/api/comps/${enc(id)}`),
+  compCreate: (details: CompDetailsInput) => post<{ compId: string }>("/api/comps", details),
+  /**
+   * Changes a comp's details. Before the draw, anything. Once drawn, only name, startsAt, listed,
+   * raceTo and finalRaceTo (a new race applies to matches not yet played); 409 for the rest.
+   * Changing the entry fee doesn't touch fees already charged. 409 once finished or cancelled.
+   */
+  compUpdate: (id: string, details: Partial<CompDetailsInput>) =>
+    post<CompDTO>(`/api/comps/${enc(id)}`, { op: "update", ...details }),
+  /**
+   * Adds a player by display name (1–30 characters; it is shown on the public site). Before the
+   * draw only. 409 if the name is already in. A name that was taken out before the draw is put
+   * back in.
+   */
+  compAddPlayer: (id: string, name: string) => post<CompDTO>(`/api/comps/${enc(id)}`, { op: "add-player", name }),
+  /**
+   * Takes a player out. Before the draw they are simply left out of it. After it, the match they
+   * are in and every later one is a walkover for the opponent; a match of theirs on a table comes
+   * off it. A fee they paid is not refunded here.
+   */
+  compWithdrawPlayer: (id: string, playerId: string) =>
+    post<CompDTO>(`/api/comps/${enc(id)}`, { op: "withdraw-player", playerId }),
+  /**
+   * Opens ONE counter sale with an entry-fee line for each of these players ("Comp entry: Sam")
+   * and answers with its id: open it and take payment like any bill. A player's fee is paid once
+   * that bill is. 409 if the comp is free, or a player already has a fee paid, waived or on a bill.
+   */
+  compTakeFees: (id: string, playerIds: string[]) =>
+    post<{ sessionId: string; comp: CompDTO }>(`/api/comps/${enc(id)}`, { op: "take-fees", playerIds }),
+  /** Manager: lets a player in without paying. 409 if their fee is paid or on a bill. */
+  compWaiveFee: (id: string, playerId: string, managerPin: string, reason: string) =>
+    post<CompDTO>(`/api/comps/${enc(id)}`, { op: "waive-fee", playerId, managerPin, reason }),
+  /**
+   * Holds free tables for the comp: they can't be started, and the floor shows them as "Comp".
+   * 409 naming the table if one has a bill on it, is out of service or is already held.
+   */
+  compHoldTables: (id: string, tableIds: string[]) => post<CompDTO>(`/api/comps/${enc(id)}`, { op: "hold-tables", tableIds }),
+  /** Gives a held table back to normal use. 409 while a match is on it. */
+  compReleaseTable: (id: string, tableId: string) => post<CompDTO>(`/api/comps/${enc(id)}`, { op: "release-table", tableId }),
+  /**
+   * Draws the bracket at random from the players who are in. Allowed before any draw, and again
+   * (a redraw) while `CompDTO.canRedraw`. Needs 3 players (single) or 4 (double), 64 at most.
+   *   409 `fees_unpaid` — players haven't paid and `allowUnpaid` wasn't true. `detail.names` lists
+   *                       them: confirm, then send again with it true.
+   */
+  compDraw: (id: string, allowUnpaid = false) => post<CompDTO>(`/api/comps/${enc(id)}`, { op: "draw", allowUnpaid }),
+  /** Throws the draw away (back to taking names), while `CompDTO.canRedraw`. */
+  compUndoDraw: (id: string) => post<CompDTO>(`/api/comps/${enc(id)}`, { op: "undo-draw" }),
+  /** Puts a ready match on a table this comp holds that has no match on it. */
+  compStartMatch: (id: string, matchId: string, tableId: string) =>
+    post<CompDTO>(`/api/comps/${enc(id)}`, { op: "start-match", matchId, tableId }),
+  /** Takes a match back off its table without a result (it was put on by mistake). */
+  compUnstartMatch: (id: string, matchId: string) => post<CompDTO>(`/api/comps/${enc(id)}`, { op: "unstart-match", matchId }),
+  /**
+   * Records who won a match that is ready or on a table. Frames are optional (send both or
+   * neither): when sent, the winner must have exactly the match's `raceTo` and the loser fewer.
+   * The table is then free for the next match.
+   */
+  compResult: (id: string, matchId: string, result: { winner: Side; aFrames?: number; bFrames?: number }) =>
+    post<CompDTO>(`/api/comps/${enc(id)}`, { op: "result", matchId, ...result }),
+  /**
+   * Manager: changes a played match's result, while `CompMatchDTO.canChangeResult`. The matches it
+   * fed are worked out again. 409 once a later match has been started.
+   */
+  compChangeResult: (
+    id: string,
+    matchId: string,
+    result: { winner: Side; aFrames?: number; bFrames?: number },
+    managerPin: string,
+    reason: string,
+  ) => post<CompDTO>(`/api/comps/${enc(id)}`, { op: "change-result", matchId, ...result, managerPin, reason }),
+  /**
+   * Pays a prize out of the cash drawer: a paid out with the reason "Comp prize: <comp>, 1st, Sam".
+   * `movementId`: a fresh `crypto.randomUUID()` per prize, kept across retries (see `payInOut`).
+   * amountCents: a multiple of 5, 5c to $10,000. Undone by voiding the paid out (End of day → Cash
+   * drawer, manager).
+   */
+  compPayPrize: (id: string, prize: { movementId: string; playerId: string; place: number; amountCents: number }) =>
+    post<CompDTO>(`/api/comps/${enc(id)}`, { op: "pay-prize", ...prize }),
+  /** Ends the comp and releases every table it holds. 409 while a match is on a table. */
+  compFinish: (id: string) => post<CompDTO>(`/api/comps/${enc(id)}`, { op: "finish" }),
+  /**
+   * Manager: calls the comp off and releases its tables. Matches on tables come off them. Entry
+   * fees already paid are left alone: refund those bills the usual way.
+   */
+  compCancel: (id: string, managerPin: string, reason: string) =>
+    post<CompDTO>(`/api/comps/${enc(id)}`, { op: "cancel", managerPin, reason }),
 
   // --- reporting --------------------------------------------------------------
   /** date = local business date YYYY-MM-DD; omit for the current business day. */
@@ -535,6 +689,32 @@ export const api = {
   /** Every ~15 s and after each change: where the playhead is, and anything stopping playback. */
   tvPlayerHeartbeat: (h: { positionS: number | null; durationS: number | null; error: string | null }) =>
     post<TvPlayerDTO>("/api/tv/player", { op: "heartbeat", ...h }),
+
+  // --- admin: loyalty (elevation cookie, like the other admin routes) ------------------------
+  /**
+   * `q`: part of a name, the last 3 digits of a number, or a whole number. Left out = the most
+   * recent 100. A search goes by POST (`op: "search"`), so what is typed is never in a URL.
+   */
+  adminLoyalty: (q?: string) =>
+    q ? post<AdminLoyaltyDTO>("/api/admin/loyalty", { op: "search", q }) : get<AdminLoyaltyDTO>("/api/admin/loyalty"),
+  /** One member and their whole ledger, newest first. */
+  adminLoyaltyMember: (id: string) =>
+    get<{ member: AdminLoyaltyMemberDTO; events: LoyaltyEventDTO[] }>(`/api/admin/loyalty?member=${enc(id)}`),
+  /** Applies from now on: nobody's ledger is rewritten. */
+  adminLoyaltySettings: (settings: LoyaltySettingsDTO, reason: string) =>
+    post<{ ok: true }>("/api/admin/loyalty", { op: "settings", ...settings, reason }),
+  /** Adds (or, negative, takes away) visits. `delta`: a whole number from −1000 to 1000, not 0. */
+  adminLoyaltyAdjust: (memberId: string, delta: number, reason: string) =>
+    post<{ member: AdminLoyaltyMemberDTO }>("/api/admin/loyalty", { op: "adjust", memberId, delta, reason }),
+  /** Fixes a name or a number. 409 if another member has the number. */
+  adminLoyaltyEdit: (memberId: string, changes: { name?: string; phone?: string }, reason: string) =>
+    post<{ member: AdminLoyaltyMemberDTO }>("/api/admin/loyalty", { op: "edit", memberId, ...changes, reason }),
+  /**
+   * Removes a member at their request: the number is cleared, the name becomes "Removed", and they
+   * come off any unpaid bill. Their past visits stay as counts. Can't be undone.
+   */
+  adminLoyaltyRemove: (memberId: string, reason: string) =>
+    post<{ ok: true }>("/api/admin/loyalty", { op: "remove", memberId, reason }),
 
   enquiries: () => get<{ enquiries: EnquiryDTO[] }>("/api/admin/enquiries"),
   setEnquiryHandled: (id: string, handled: boolean) => post<{ ok: true }>("/api/admin/enquiries", { id, handled }),

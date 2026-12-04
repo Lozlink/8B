@@ -8,6 +8,7 @@ import { AdjustmentRows } from "@/components/bill-rows";
 import { DiscountPanel } from "@/components/discount-panel";
 import { EditTimesDialog } from "@/components/edit-times-dialog";
 import { ItemsPanel } from "@/components/items-panel";
+import { RewardsRow } from "@/components/loyalty/rewards-row";
 import { PaidBillActions, RefundsSection } from "@/components/paid-bill-actions";
 import { PartsPanel } from "@/components/split-panel";
 import { useToast } from "@/components/toast";
@@ -172,6 +173,8 @@ export function SessionDetailSheet({ sessionId, onClose, onCharge }: Props) {
           ) : null}
 
           <ItemsPanel session={s} reload={load} />
+
+          <RewardsRow session={s} reload={load} />
 
           <DiscountPanel session={s} baseCents={billNow ? discountBase(billNow) : null} reload={load} />
 

@@ -14,6 +14,9 @@ export function SiteFooter() {
             <SiteLink href="/functions" className="rounded-sm py-1 text-chalk underline decoration-line underline-offset-4 hover:decoration-brand">
               {site.functions.navLabel}
             </SiteLink>
+            <SiteLink href="/comps" className="rounded-sm py-1 text-chalk underline decoration-line underline-offset-4 hover:decoration-brand">
+              {site.comps.navLabel}
+            </SiteLink>
             <SiteLink href="/contact" className="rounded-sm py-1 text-chalk underline decoration-line underline-offset-4 hover:decoration-brand">
               {site.contact.navLabel}
             </SiteLink>

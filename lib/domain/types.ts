@@ -1,5 +1,6 @@
 /** DTOs shared by server routes and client components. Dates are ISO strings. */
 import type { PricingRateCard, PricingSettings, PriceLine } from "@/lib/pricing";
+import type { CompFormat, MatchStatus, Side } from "@/lib/comps/types";
 import type { CheckoutStatus, SessionStatus } from "./machine";
 
 export type StaffRole = "staff" | "manager";
@@ -227,6 +228,8 @@ export interface SessionDTO {
   intervals: IntervalDTO[];
   /** Latest Terminal checkout attempt, if any. */
   checkout: CheckoutDTO | null;
+  /** The loyalty member this bill belongs to. Null = none (always null on counter sales and parts). */
+  loyalty: SessionLoyaltyDTO | null;
 }
 
 export interface PricingConfigDTO {
@@ -263,6 +266,10 @@ export interface FloorDTO {
   discounts: DiscountDTO[];
   /** The cash drawer for the business day running now: whether the float has been counted. */
   drawer: FloorDrawerDTO;
+  /** Loyalty as it is set up now. When `on` is false, no screen offers it. */
+  loyalty: LoyaltySettingsDTO;
+  /** Tables held for a comp right now. A held table can't be started; its card says "Comp". */
+  compHolds: FloorCompHoldDTO[];
 }
 
 /** The floor shows "Count the float" until `opened`. Moves on every iPad when it's counted. */
@@ -418,8 +425,11 @@ export interface SummarySessionRow {
 }
 
 export type MarkPaidOutcome =
-  /** `amountCents` is what was collected (cash: rounded to 5c). */
-  | { kind: "paid"; method: SettledMethod; via: SettledVia; amountCents: number }
+  /**
+   * `amountCents` is what was collected (cash: rounded to 5c). `loyalty` is there when a member
+   * was on the bill and loyalty is on: what paying it did, for the toast.
+   */
+  | { kind: "paid"; method: SettledMethod; via: SettledVia; amountCents: number; loyalty?: LoyaltyPaidDTO }
   /** A pending card checkout turned out to have completed — it's paid by card; don't take cash. */
   | { kind: "already_paid_by_card" };
 
@@ -949,4 +959,310 @@ export interface PublicSongRequestDTO {
   channel: string | null;
   status: PublicRequestStatus;
   ahead: number | null;
+}
+
+// ---------------------------------------------------------------------------
+// Loyalty: every N visits earns a reward (docs/BATCH4-SPEC.md, lib/server/loyalty.ts).
+// A member is a mobile number and a first name. The number is never sent whole to a screen.
+// ---------------------------------------------------------------------------
+
+export interface LoyaltySettingsDTO {
+  on: boolean;
+  /** Visits per reward (2–50). */
+  visits: number;
+  /** A table's bill must have at least this many billed minutes to count as a visit (0–600). */
+  minMinutes: number;
+  /** What the reward is called. It goes on the bill as the discount's name (1–60 characters). */
+  rewardName: string;
+  /** What the reward takes off a bill ($1 to $1,000). */
+  rewardCents: number;
+}
+
+export interface LoyaltyMemberDTO {
+  id: string;
+  name: string;
+  /** "04xx xxx 123": the last three digits only. "" for a member who has been removed. */
+  phoneMasked: string;
+  /** Visits banked: the sum of the member's ledger. Negative is possible after a manager's adjustment. */
+  balance: number;
+  /** Visits per reward right now (LoyaltySettingsDTO.visits), so "7 of 10" needs nothing else. */
+  target: number;
+  /**
+   * How many rewards the member can put on a bill right now: what the balance covers, less the
+   * ones already sitting on unpaid bills. "Use it" is offered when this is above 0.
+   */
+  rewardsReady: number;
+  /** A visit has already been counted for the business day running now: another bill today earns nothing. */
+  countedToday: boolean;
+}
+
+/**
+ * What paying a bill did for its member.
+ *   visit           — a visit was counted
+ *   redeemed        — the reward on the bill was used (a bill that uses a reward earns no visit)
+ *   already_counted — the member already had a visit today
+ *   too_short       — fewer billed minutes than a visit needs
+ */
+export type LoyaltyOutcome = "visit" | "redeemed" | "already_counted" | "too_short";
+
+/** In the answer to `api.markPaid`: enough for "Visit 8 of 10 counted" / "Free hour used". */
+export interface LoyaltyPaidDTO {
+  outcome: LoyaltyOutcome;
+  memberName: string;
+  /** After this bill. */
+  balance: number;
+  target: number;
+  rewardName: string;
+}
+
+export interface SessionLoyaltyDTO {
+  member: LoyaltyMemberDTO;
+  /** The bill's discount is this member's reward (`SessionDTO.discount` is it). Taking the discount off gives the reward back. */
+  rewardOnBill: boolean;
+  /** Once the bill is paid: what paying it did. Null before then, and if loyalty was off. */
+  outcome: LoyaltyOutcome | null;
+}
+
+/** A member on the Admin → Loyalty list. */
+export interface AdminLoyaltyMemberDTO extends LoyaltyMemberDTO {
+  rewardsUsed: number;
+  /** ISO; when their last visit was counted. */
+  lastVisitAt: string | null;
+  createdAt: string;
+  createdByName: string;
+  /** Set once the member has been removed at their request. Their name reads "Removed". */
+  removed: { at: string; byName: string; reason: string } | null;
+}
+
+/** One row of a member's ledger. */
+export interface LoyaltyEventDTO {
+  id: string;
+  kind: "visit" | "redeem" | "reverse" | "adjust";
+  delta: number;
+  at: string;
+  /** Who put the member (or the reward) on the bill, reversed it, or made the adjustment. */
+  byName: string | null;
+  approvedByName: string | null;
+  reason: string | null;
+  /** The bill it came from, and what to call it ("Table 3"). Null for an adjustment. */
+  sessionId: string | null;
+  billLabel: string | null;
+  /** A later `reverse` row undid this one. */
+  reversed: boolean;
+}
+
+/**
+ * The watch list: visits each staff member has put on members in the last 30 days. `flagged` lists
+ * members who got 5 or more of their visits from that one staff member in that time.
+ */
+export interface LoyaltyWatchRowDTO {
+  staffId: string;
+  staffName: string;
+  visits: number;
+  flagged: { memberId: string; memberName: string; visits: number }[];
+}
+
+/** GET /api/admin/loyalty */
+export interface AdminLoyaltyDTO {
+  settings: LoyaltySettingsDTO;
+  /** Members who haven't been removed. */
+  memberCount: number;
+  /** Up to 100 members matching the search, most recent visit first. */
+  members: AdminLoyaltyMemberDTO[];
+  /** Staff with visits in the last 30 days, most first. */
+  watch: LoyaltyWatchRowDTO[];
+}
+
+// ---------------------------------------------------------------------------
+// Comps: single and double elimination, run from the staff app (docs/BATCH4-SPEC.md,
+// lib/server/comps.ts). The bracket itself is worked out by lib/comps.
+// ---------------------------------------------------------------------------
+
+/**
+ *   scheduled — taking names; not drawn
+ *   running   — drawn
+ *   finished / cancelled — over
+ */
+export type CompStatus = "scheduled" | "running" | "finished" | "cancelled";
+
+export interface CompSummaryDTO {
+  id: string;
+  name: string;
+  /** ISO */
+  startsAt: string;
+  format: CompFormat;
+  status: CompStatus;
+  /** 0 = free to enter. */
+  entryFeeCents: number;
+  /** Shown on the public site. */
+  listed: boolean;
+  /** Players who are in (not withdrawn). */
+  playerCount: number;
+  /** Once there is a champion. */
+  winnerName: string | null;
+}
+
+/**
+ * Where a player's entry fee stands.
+ *   free    — the comp has no fee
+ *   unpaid  — nothing charged yet, or the sale it was on was voided or refunded in full
+ *   on_bill — on a bill that hasn't been paid (`feeSessionId` is the bill)
+ *   paid    — on a paid bill. A sale with entry fees can't be discounted or split, so a paid
+ *             bill means the fee was collected. A part refund leaves its players paid.
+ *   waived  — a manager let them in without paying
+ */
+export type CompFeeState = "free" | "unpaid" | "on_bill" | "paid" | "waived";
+
+export interface CompPlayerDTO {
+  id: string;
+  name: string;
+  /** 1…n in the draw that stands. Null = not in it. */
+  seed: number | null;
+  withdrawn: boolean;
+  fee: CompFeeState;
+  /** The bill the entry fee is on (on_bill or paid). */
+  feeSessionId: string | null;
+  /** Where they finished, once that is decided. Players who went out in the same round share a place. */
+  place: number | null;
+}
+
+export interface CompSideDTO {
+  playerId: string | null;
+  /** The player's name. Null while the side isn't known, and for a bye. */
+  name: string | null;
+  bye: boolean;
+  /** While the side isn't known: where it comes from, e.g. "Winner of W1-3". */
+  from: string | null;
+  frames: number | null;
+}
+
+export interface CompMatchDTO {
+  id: string;
+  /** "W1-3": bracket, round, slot (lib/comps `matchCode`). */
+  code: string;
+  bracket: "W" | "L" | "GF";
+  round: number;
+  slot: number;
+  /** "Semi-final", "Losers' round 2", "Grand final"… */
+  roundName: string;
+  status: MatchStatus;
+  /** Frames needed to win this match. */
+  raceTo: number;
+  a: CompSideDTO;
+  b: CompSideDTO;
+  winner: Side | null;
+  walkover: boolean;
+  /** The table it is on, or was played on. */
+  table: { id: string; name: string } | null;
+  /** A played result that a manager can still change (nothing after it has started). */
+  canChangeResult: boolean;
+}
+
+export interface CompHoldDTO {
+  tableId: string;
+  tableName: string;
+  /** The match on the table now. Null = free for the next match, and can be released. */
+  matchId: string | null;
+}
+
+/** A prize paid out of the drawer (a paid out). */
+export interface CompPrizeDTO {
+  /** The cash movement's id. */
+  id: string;
+  place: number;
+  playerId: string;
+  playerName: string;
+  amountCents: number;
+  at: string;
+  byName: string;
+  /** A manager voided the paid out (End of day → Cash drawer). It no longer counts. */
+  voided: boolean;
+}
+
+export interface CompDTO extends CompSummaryDTO {
+  raceTo: number;
+  finalRaceTo: number;
+  /** Double elimination: the final is played again if the losers' bracket winner takes it. */
+  gfReset: boolean;
+  /** Everyone who was added, in the order they were added, withdrawn players included. */
+  players: CompPlayerDTO[];
+  /** The draw that stands, in bracket order: byes and the unneeded reset final included. Empty before the draw. */
+  matches: CompMatchDTO[];
+  holds: CompHoldDTO[];
+  prizes: CompPrizeDTO[];
+  /** Entry fees on paid bills, less anything refunded on those bills. */
+  poolCents: number;
+  /** Prizes paid out that haven't been voided. */
+  paidOutCents: number;
+  /** Places decided so far, best first. */
+  placings: { place: number; playerIds: string[]; names: string[] }[];
+  /** Drawn, and no match has been started: the draw can be done again or undone. */
+  canRedraw: boolean;
+}
+
+/** On the floor: a table held for a comp, and the match on it. */
+export interface FloorCompHoldDTO {
+  tableId: string;
+  compId: string;
+  compName: string;
+  match: { id: string; code: string; roundName: string; aName: string; bName: string; raceTo: number } | null;
+}
+
+// --- Public: /comps and /comps/[id] on the public site. Display names only, never a phone. ---
+
+export interface PublicCompSummaryDTO {
+  id: string;
+  name: string;
+  startsAt: string;
+  format: CompFormat;
+  entryFeeCents: number;
+  /** A cancelled or unlisted comp is never sent. */
+  status: "scheduled" | "running" | "finished";
+  playerCount: number;
+  winnerName: string | null;
+}
+
+/** What the /comps page lists. */
+export interface PublicCompsDTO {
+  /** Scheduled and running comps, soonest first. */
+  upcoming: PublicCompSummaryDTO[];
+  /** The last 5 finished comps, newest first. */
+  results: PublicCompSummaryDTO[];
+}
+
+export interface PublicCompSideDTO {
+  name: string | null;
+  /** While the side isn't known: "Winner of W1-3". */
+  from: string | null;
+  frames: number | null;
+}
+
+/** A match on the public bracket. Byes and the unneeded reset final are left out. */
+export interface PublicCompMatchDTO {
+  code: string;
+  bracket: "W" | "L" | "GF";
+  round: number;
+  slot: number;
+  roundName: string;
+  status: "waiting" | "ready" | "on_table" | "done";
+  raceTo: number;
+  a: PublicCompSideDTO;
+  b: PublicCompSideDTO;
+  winner: Side | null;
+  walkover: boolean;
+  /** While it's on a table. */
+  tableName: string | null;
+}
+
+/** GET /api/public/comps/[id] */
+export interface PublicCompDTO extends PublicCompSummaryDTO {
+  /** Server clock (ISO). */
+  serverNow: string;
+  raceTo: number;
+  finalRaceTo: number;
+  /** Players who are in, in seed order once drawn, else the order they entered. */
+  players: string[];
+  /** Empty before the draw. */
+  matches: PublicCompMatchDTO[];
+  placings: { place: number; names: string[] }[];
 }

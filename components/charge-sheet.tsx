@@ -6,6 +6,7 @@ import { ActionDialog } from "@/components/action-dialog";
 import { AdjustmentRows } from "@/components/bill-rows";
 import { DiscountPanel } from "@/components/discount-panel";
 import { ItemsPanel } from "@/components/items-panel";
+import { RewardsRow } from "@/components/loyalty/rewards-row";
 import { BillDetailsSection } from "@/components/bill-details";
 import { NextBillButton, PartHeader, PartsPanel, SplitButton } from "@/components/split-panel";
 import { ReceiptButton } from "@/components/receipt-button";
@@ -25,6 +26,7 @@ import { cashDueCents } from "@/lib/domain/bill";
 import { checkoutLabel } from "@/lib/client/session-view";
 import { inSplit, nextUnpaidBill, type NextBill } from "@/lib/client/split-view";
 import { useParentBill } from "@/lib/client/use-parent-bill";
+import { useLoyaltyPaidToast } from "@/lib/client/use-loyalty-paid-toast";
 
 /** Hands the iPad over to another app's link (Square POS). Kept out of the component on purpose. */
 function leaveFor(url: string): void {
@@ -123,6 +125,8 @@ function ChargeSheetBody({
 
   const session = detail?.session ?? null;
   const bill = detail ? billOf(detail) : null;
+  // Loyalty's word once the bill is paid: from Mark paid's answer, or when the bill turns paid on its own.
+  const sayLoyalty = useLoyaltyPaidToast(session, floor?.loyalty);
   // What the sheet is showing right now. Every money action sends it, so a bill that moved under us
   // (another iPad, a discount) is refused instead of charged at the new figure.
   const shownTotal = bill ? bill.totalCents : undefined;
@@ -234,6 +238,7 @@ function ChargeSheetBody({
       () => api.markPaid(sessionId, "cash", false, shownTotal),
       (r) => {
         if (r.kind === "already_paid_by_card") setAlreadyCard(true);
+        else sayLoyalty(r.loyalty);
         if (r.warnings.length) setWarnings(r.warnings);
       },
     );
@@ -434,6 +439,7 @@ function ChargeSheetBody({
               <PartHeader session={session} parent={parentBill} disabled={pending} onOpen={onOpenBill} />
               <PartsPanel session={session} disabled={pending || live} onOpen={onOpenBill} onChanged={load} />
               <ItemsPanel session={session} reload={load} busy={pending} />
+              <RewardsRow session={session} reload={load} busy={pending} />
               <DiscountPanel session={session} baseCents={bill ? discountBase(bill) : null} reload={load} busy={pending} />
             </>
           ) : null}
@@ -630,6 +636,7 @@ function ChargeSheetBody({
             const r = await api.markPaid(sessionId, "card", true, shownTotal);
             if (r.warnings.length) setWarnings(r.warnings);
             if (r.kind === "already_paid_by_card") setAlreadyCard(true);
+            else sayLoyalty(r.loyalty);
             await load();
             void refetch();
           }}

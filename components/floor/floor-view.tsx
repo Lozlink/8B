@@ -4,6 +4,7 @@ import { useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import { DetailsDialog } from "@/components/bill-details";
 import { ChargeSheet } from "@/components/charge-sheet";
+import { CompTableCard } from "@/components/comps/comp-table-card";
 import { CountFloatDialog } from "@/components/drawer/count-float-dialog";
 import { SessionDetailSheet } from "@/components/session-detail-sheet";
 import { Button, Notice, Sheet, Spinner } from "@/components/ui";
@@ -16,7 +17,7 @@ import { authRedirect, errorMessage } from "@/lib/client/errors";
 import { useFloor, useServerNow } from "@/lib/client/floor-context";
 import { useKeyedAction } from "@/lib/client/use-action";
 import { useScanHandler } from "@/lib/client/use-scan-handler";
-import type { SessionDTO, TableDTO } from "@/lib/domain/types";
+import type { FloorCompHoldDTO, SessionDTO, TableDTO } from "@/lib/domain/types";
 import { formatClock } from "@/lib/format";
 import { formatCents } from "@/lib/pricing";
 import { estimate } from "@/lib/client/session-view";
@@ -47,6 +48,9 @@ export function FloorView() {
     for (const s of floor.sessions) if (s.currentTableId) map.set(s.currentTableId, s);
     return map;
   }, [floor]);
+
+  // Tables held for a comp: their card says "Comp" instead of offering Start.
+  const holdByTable = useMemo(() => new Map<string, FloorCompHoldDTO>((floor?.compHolds ?? []).map((h) => [h.tableId, h])), [floor]);
 
   const actions: CardActions = useMemo(
     () => ({
@@ -103,7 +107,7 @@ export function FloorView() {
     .slice()
     .sort((a, b) => a.sortOrder - b.sortOrder);
 
-  const freeTables = tables.filter((t) => t.active && !bySession.has(t.id));
+  const freeTables = tables.filter((t) => t.active && !bySession.has(t.id) && !holdByTable.has(t.id));
 
   const doStop = async (s: SessionDTO) => {
     const result = await run(keyOf(s), () => api.stop(s.id));
@@ -157,18 +161,19 @@ export function FloorView() {
         <p className="py-16 text-center text-lg text-muted">No tables set up. A manager can add them under Admin.</p>
       ) : (
         <ul className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
-          {tables.map((t) => (
-            <li key={t.id} className="flex">
-              <TableCard
-                table={t}
-                session={bySession.get(t.id) ?? null}
-                pricing={floor.pricing}
-                nowMs={nowMs}
-                busy={busy(t.id)}
-                actions={actions}
-              />
-            </li>
-          ))}
+          {tables.map((t) => {
+            const session = bySession.get(t.id) ?? null;
+            const hold = session ? undefined : holdByTable.get(t.id);
+            return (
+              <li key={t.id} className="flex">
+                {hold ? (
+                  <CompTableCard table={t} hold={hold} />
+                ) : (
+                  <TableCard table={t} session={session} pricing={floor.pricing} nowMs={nowMs} busy={busy(t.id)} actions={actions} />
+                )}
+              </li>
+            );
+          })}
         </ul>
       )}
 
