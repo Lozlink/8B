@@ -72,7 +72,10 @@ export interface DiscountDTO {
   value: number | null;
 }
 
-/** The discount on a bill. One per bill, off the whole bill (table time + items). */
+/**
+ * The discount on a bill. One per bill, off the whole bill: table time + items, plus what any bills
+ * put on it brought (`SessionDTO.combinedCents`).
+ */
 export interface BillDiscountDTO {
   /** Square catalogue discount id; null = typed in by a manager. */
   discountId: string | null;
@@ -206,7 +209,7 @@ export interface SessionDTO {
   billedMinutes: number | null;
   /**
    * What is owed on THIS bill once the session is stopped:
-   * table time + itemsCents − discount.cents − splitOffCents + combinedCents. Null while running.
+   * table time + itemsCents + combinedCents − discount.cents − splitOffCents. Null while running.
    * On a bill that is itself on another bill (`combinedInto`) it is still the bill's own amount:
    * what it added to the other bill, where it is collected.
    */

@@ -267,16 +267,22 @@ describe("billTotals with a discount and a split", () => {
     }
   });
 
-  it("a bill put on this one is added as it is: the discount stays on this bill's own lines", () => {
-    // Own base 3700 (3400 taxed), 10% off = 370 → 3330. Another bill brings 3000 (GST 273).
-    const t = billTotals(2500, [coke, water], { discountCents: 370, combinedCents: 3000, combinedGstCents: 273 });
-    expect(t).toMatchObject({ discountCents: 370, combinedCents: 3000, totalCents: 6330 });
-    // Own taxed share = 3330 × 3400/3700 = 3060 → 278, exactly as without the other bill, plus its own 273.
-    expect(t.gstCents).toBe(278 + 273);
-    // The discount is capped at the bill's own lines, never at what the other bill brought.
-    expect(billTotals(1000, [], { discountCents: 5000, combinedCents: 3000 })).toMatchObject({ discountCents: 1000, totalCents: 3000 });
-    // With nothing of its own, the bill is exactly what was put on it.
+  it("the discount comes off the whole bill, the bills put on it included", () => {
+    // Own base 3700 (3400 taxed). Another bill brings 3000 (GST 273). 10% of the whole 6700 = 670.
+    const d = discountCentsFor(3700 + 3000, "percent", 1000);
+    expect(d).toBe(670);
+    const t = billTotals(2500, [coke, water], { discountCents: d, combinedCents: 3000, combinedGstCents: 273 });
+    expect(t).toMatchObject({ discountCents: 670, combinedCents: 3000, totalCents: 6030 });
+    // Nine tenths of each is left. Of the 6030, 6030 × 3000/6700 = 2700 came from the other bill and
+    // 3330 is this bill's own: taxed share 3330 × 3400/3700 = 3060 → 278. The other bill's 273 × 2700/3000 → 246.
+    expect(t.gstCents).toBe(278 + 246);
+    // An amount is capped at the whole bill, not at this bill's own lines.
+    expect(billTotals(1000, [], { discountCents: 2500, combinedCents: 3000 })).toMatchObject({ discountCents: 2500, totalCents: 1500 });
+    expect(billTotals(1000, [], { discountCents: 9000, combinedCents: 3000 })).toMatchObject({ discountCents: 4000, totalCents: 0, gstCents: 0 });
+    // With nothing of its own and no discount, the bill is exactly what was put on it.
     expect(billTotals(0, [], { combinedCents: 3000, combinedGstCents: 273 })).toMatchObject({ totalCents: 3000, gstCents: 273 });
+    // With no discount the two simply add up, GST and all.
+    expect(billTotals(2500, [coke, water], { combinedCents: 3000, combinedGstCents: 273 })).toMatchObject({ totalCents: 6700, gstCents: 309 + 273 });
   });
 
   it("a split comes off the whole of a bill with others on it, and the GST in proportion", () => {
@@ -287,6 +293,8 @@ describe("billTotals with a discount and a split", () => {
     expect(t.gstCents).toBe(91 + 137);
     // A split can't take more than the whole bill.
     expect(billTotals(2000, [], { combinedCents: 3000, splitOffCents: 9000 })).toMatchObject({ splitOffCents: 5000, totalCents: 0, gstCents: 0 });
+    // Discount first, then the split, both off the whole: 5000 − 500 − 1500 = 3000.
+    expect(billTotals(2000, [], { discountCents: 500, combinedCents: 3000, splitOffCents: 1500 })).toMatchObject({ totalCents: 3000 });
   });
 
   it("the identity holds with bills put on it, and the GST brought is never more than what was brought", () => {
@@ -301,14 +309,14 @@ describe("billTotals with a discount and a split", () => {
       const base = table + itemsCents(items);
       const combined = Math.floor(next() * 30_000);
       const combinedGst = Math.floor(combined / 11);
-      const discountIn = Math.floor(next() * (base + 500));
+      const discountIn = Math.floor(next() * (base + combined + 500));
       const splitIn = Math.floor(next() * (base + combined + 500));
       const t = billTotals(table, items, { discountCents: discountIn, splitOffCents: splitIn, combinedCents: combined, combinedGstCents: combinedGst });
 
-      expect(t.totalCents).toBe(t.tableCents + t.itemsCents - t.discountCents + t.combinedCents - t.splitOffCents);
+      expect(t.totalCents).toBe(t.tableCents + t.itemsCents + t.combinedCents - t.discountCents - t.splitOffCents);
       expect(t.totalCents).toBeGreaterThanOrEqual(0);
-      expect(t.discountCents).toBe(Math.min(discountIn, base));
-      expect(t.splitOffCents).toBe(Math.min(splitIn, base - t.discountCents + combined));
+      expect(t.discountCents).toBe(Math.min(discountIn, base + combined));
+      expect(t.splitOffCents).toBe(Math.min(splitIn, base + combined - t.discountCents));
       expect(Number.isInteger(t.gstCents)).toBe(true);
       expect(t.gstCents).toBeGreaterThanOrEqual(0);
       // never more than a full eleventh of what is left to pay (each side rounds once)

@@ -293,9 +293,11 @@ export const api = {
   /**
    * Puts bill `billId` on bill `id`, so the two are paid as one (two tables, a table and a counter
    * sale, a share and something bought at the counter). Both must be stopped and awaiting payment.
-   * `id` stays and its total goes up by exactly what `billId` owed (`SessionDTO.combined` lists
-   * it); `billId` becomes status "combined": it leaves its table and the Unpaid list, and nothing
-   * can be done to it until it is taken back off. Neither bill's own lines or discount change.
+   * `id` stays and takes on what `billId` owed (`SessionDTO.combined` lists it); `billId` becomes
+   * status "combined": it leaves its table and the Unpaid list, and nothing can be done to it
+   * until it is taken back off. `billId` itself doesn't change. `id` is worked out again as one
+   * bill: a discount on it comes off the whole, so its `discount.cents` moves with what was added
+   * (with no discount on `id`, its total goes up by exactly what `billId` owed).
    * Paying `id` pays both.
    * 409 (the message says which and why) when: either bill is running, paid, void or already on
    * another bill; `id` is a share of a split bill; `billId` has bills on it, comp entry fees on
@@ -305,7 +307,8 @@ export const api = {
   combine: (id: string, billId: string) => post<{ ok: true }>(`/api/sessions/${enc(id)}/combine`, { billId }),
   /**
    * Takes a combined bill (`SessionDTO.combinedInto` set, status "combined") back off the bill it
-   * is on. It is awaiting payment again, on the Unpaid list, for what it was. 409 once the bill it
+   * is on. It is awaiting payment again, on the Unpaid list, for what it was, and the bill it was
+   * on is worked out again without it (its discount included). 409 once the bill it
    * is on has been paid (a manager reverses that payment first), or while that bill has a card
    * request on the Terminal or a Square POS cash sale under way.
    */

@@ -38,7 +38,8 @@ export function cashDueCents(totalCents: number): number {
 }
 
 /**
- * What a discount takes off a bill whose table time + items come to `baseCents`.
+ * What a discount takes off a bill that comes to `baseCents` before it: table time + items, plus
+ * what any bills put on it brought.
  * percent: `value` is basis points (1000 = 10%), rounded half up to the cent.
  * amount:  `value` is cents, capped at the bill.
  * The server stores the result (sessions.discount_cents); the screens use this for live estimates.
@@ -61,15 +62,17 @@ export interface BillAdjustments {
 }
 
 /**
- * The bill: totalCents = tableCents + itemsCents − discountCents + combinedCents − splitOffCents.
+ * The bill: totalCents = tableCents + itemsCents + combinedCents − discountCents − splitOffCents.
  *
- * The discount belongs to this bill's own table time and items; bills put on this one arrive
- * already worked out and are only added. A split takes money off the whole of it.
+ * The discount and the split come off the whole of it: the bill's own table time and items, and
+ * the bills put on it at what each brought. (A discount one of those bills had of its own is
+ * already inside what it brought.) So the discount is capped at the whole bill, and a percentage is
+ * worked out by the caller on `tableCents + itemsCents + combinedCents`.
  *
- * GST is one eleventh of the taxed share of what is left to pay. On the bill's own lines the
- * discount comes off taxed and GST-free lines in proportion (for the usual bill, where everything
- * is taxed, that is simply one eleventh). Bills put on this one bring the GST each of them worked
- * out. A split comes off all of it in proportion.
+ * GST is one eleventh of the taxed share of what is left to pay. The discount and any split come
+ * off every line in proportion: taxed and GST-free lines of the bill's own, and the bills put on
+ * it, which bring the GST each of them worked out. For the usual bill, where everything is taxed
+ * and nothing else is on it, that is simply one eleventh of the total.
  */
 export function billTotals(tableCents: number, items: readonly BillItem[], adjust: BillAdjustments = {}): BillTotals & {
   discountCents: number;
@@ -79,11 +82,11 @@ export function billTotals(tableCents: number, items: readonly BillItem[], adjus
   const all = itemsCents(items);
   const taxedItems = itemsCents(items.filter((i) => i.taxed));
   const base = tableCents + all;
-  const discountCents = Math.min(adjust.discountCents ?? 0, base);
   const combinedCents = Math.max(0, adjust.combinedCents ?? 0);
-  const gross = base - discountCents + combinedCents;
-  const splitOffCents = Math.min(adjust.splitOffCents ?? 0, gross);
-  const totalCents = gross - splitOffCents;
+  const gross = base + combinedCents;
+  const discountCents = Math.min(adjust.discountCents ?? 0, gross);
+  const splitOffCents = Math.min(adjust.splitOffCents ?? 0, gross - discountCents);
+  const totalCents = gross - discountCents - splitOffCents;
   // How much of what is left came from other bills, and how much is this bill's own lines.
   const combinedLeft = combinedCents === 0 ? 0 : Math.round((totalCents * combinedCents) / gross);
   const ownLeft = totalCents - combinedLeft;

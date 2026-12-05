@@ -1,19 +1,26 @@
 /** What staff see when bills are put on one another. Pure: no I/O. */
+import { discountCentsFor } from "@/lib/domain/bill";
 import { isCheckoutLive } from "@/lib/domain/machine";
 import type { CombinedBillDTO, SessionDTO } from "@/lib/domain/types";
-import { adjustmentsSummary, billCan, billTitle, withName, type BillView } from "./bill-view";
+import { adjustmentsSummary, billCan, billTitle, sessionBill, withName, type BillView } from "./bill-view";
 
 /** Shown in place of Void on a bill whose other bills have to come off first. */
 export const VOID_BLOCKED_NOTE = "Take the other bills off before voiding this one.";
 
 /**
  * true when the bills on this one have to be taken off before a manager can void it. They can
- * always come off, except when shares split off this bill have taken more than its own lines hold:
- * what is left is then less than those bills brought. In that one case the server lets the void
- * through and writes them off with it, so Void is offered.
+ * always come off, except when shares split off this bill have taken more than its own lines hold
+ * (its table time and items, less its discount worked out on those alone). In that one case the
+ * server lets the void through and writes them off with it, so Void is offered. The server works
+ * out the same sum.
  */
-export function voidNeedsTakeOff(s: Pick<SessionDTO, "combined" | "combinedCents" | "totalCents">): boolean {
-  return s.combined.length > 0 && (s.totalCents ?? 0) >= s.combinedCents;
+export function voidNeedsTakeOff(s: SessionDTO): boolean {
+  if (s.combined.length === 0) return false;
+  const bill = sessionBill(s);
+  if (!bill) return true;
+  const own = bill.tableCents + bill.itemsCents;
+  const ownDiscount = s.discount ? discountCentsFor(own, s.discount.kind, s.discount.value) : 0;
+  return own - ownDiscount - bill.splitOffCents >= 0;
 }
 
 /** How many bills a table card or Unpaid row names before it just counts them. */

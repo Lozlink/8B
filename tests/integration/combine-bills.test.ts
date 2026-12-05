@@ -109,6 +109,17 @@ const reverse = (id: string) => reversePaid(h.staff.managerActor, h.staff.manage
 const conflicts = (p: Promise<unknown>, message: string | RegExp) => expect(p).rejects.toMatchObject({ status: 409, message });
 const refusedAsCombined = (p: Promise<unknown>) => conflicts(p, COMBINED_MESSAGE);
 
+/** What a discount takes off a base, worked out here and not by the server: percentages are basis points, rounded half up. */
+function discountOn(kind: "percent" | "amount" | null, value: number | null, base: number): number {
+  if (!kind || !value || base <= 0) return 0;
+  return kind === "amount" ? Math.min(value, base) : Math.min(base, Math.floor((base * value + 5000) / 10000));
+}
+/** The discount a bill carries, on this base (its own table time and items, plus what is combined on it). */
+async function discountFor(id: string, base: number): Promise<number> {
+  const s = await getSession(h, id);
+  return discountOn(s.discount_kind, s.discount_value, base);
+}
+
 /** A row as stored, less what changes on every write (and whatever else the caller doesn't compare). */
 type Snap = Record<string, unknown>;
 async function snap(id: string, ...drop: string[]): Promise<Snap> {
@@ -248,7 +259,7 @@ describe("C1. putting a bill on another", () => {
     const source = await tableBill({ table: "Table 2", minutes: 85, coke: 2, water: 1, discount: "D_125" }); // 3542 + 1200 = 4742 − 593
     expect(await totalOf(target)).toBe(2655);
     expect(await totalOf(source)).toBe(4149);
-    const targetBefore = await snap(target, "checkout_attempt");
+    const targetBefore = await snap(target, "checkout_attempt", "discount_cents");
     const sourceBefore = await snap(source, "current_table_id");
     const sourceItems = await getItems(h, source);
     const sourceIntervals = await getIntervals(h, source);
@@ -263,17 +274,18 @@ describe("C1. putting a bill on another", () => {
     expect(await getItems(h, source)).toEqual(sourceItems);
     expect(await getIntervals(h, source)).toEqual(sourceIntervals);
     expect(await getCheckouts(h, source)).toHaveLength(0);
-    // The bill it is on: what the other brought, and nothing else. It keeps its table and its own discount.
-    expect(await snap(target, "checkout_attempt")).toEqual({ ...targetBefore, combined_cents: 4149, total_cents: 2655 + 4149 });
+    // The bill it is on: what the other brought. It keeps its table, and its 10% now comes off the whole:
+    // 10% of 2950 + 4149 = 7099 is $7.10 (not $2.95 and then the other bill's $41.49 as it stood).
+    expect(await snap(target, "checkout_attempt", "discount_cents")).toEqual({ ...targetBefore, combined_cents: 4149, total_cents: 7099 - 710 });
     expect((await getSession(h, target)).checkout_attempt).toBe(1);
     expect(await occupiedTables(h)).toEqual(["Table 1"]);
-    expect(await expectBillAddsUp(h, target)).toMatchObject({ tableCents: 2500, itemsCents: 450, discountCents: 295, splitOffCents: 0, combinedCents: 4149, totalCents: 6804 });
+    expect(await expectBillAddsUp(h, target)).toMatchObject({ tableCents: 2500, itemsCents: 450, discountCents: 710, splitOffCents: 0, combinedCents: 4149, totalCents: 6389 });
     await expectBillAddsUp(h, source);
 
     const [onTarget] = await audits(h, target, "session.combine");
     expect(onTarget.actor_staff_id).toBe(actor.staffId);
-    expect(onTarget.before).toMatchObject({ total_cents: 2655 });
-    expect(onTarget.after).toMatchObject({ bill_id: source, label: "Table 2", amount_cents: 4149, combined_cents: 4149, total_cents: 6804 });
+    expect(onTarget.before).toMatchObject({ total_cents: 2655, discount_cents: 295 });
+    expect(onTarget.after).toMatchObject({ bill_id: source, label: "Table 2", amount_cents: 4149, combined_cents: 4149, discount_cents: 710, total_cents: 6389 });
     const [onSource] = await audits(h, source, "session.combined");
     expect(onSource.actor_staff_id).toBe(actor.staffId);
     expect(onSource.before).toMatchObject({ status: "awaiting_payment" });
@@ -326,7 +338,7 @@ describe("C1. putting a bill on another", () => {
     expect((await getUnpaid()).sessions.map((s) => s.id).sort()).toEqual([target, ...(await h.sql<{ id: string }[]>`select id from public.sessions where split_of = ${source}`).map((r) => r.id)].sort());
   });
 
-  it("the total after is the total before plus the other bill's total, to the cent, whatever discount either carries", async () => {
+  it("the bill and the bill put on it add up to the whole, to the cent; a discount on the bill that stays comes off the whole", async () => {
     const sources: [string, () => Promise<string>][] = [
       ["a table's bill with no discount", () => tableBill({ table: "Table 2", minutes: 85 })],
       ["a table's bill with 10% off, Coke and GST-free water", () => tableBill({ table: "Table 2", minutes: 60, coke: 2, water: 1, discount: "D_10" })],
@@ -351,13 +363,22 @@ describe("C1. putting a bill on another", () => {
         const attemptBefore = (await getSession(h, target)).checkout_attempt;
         const tTotal = await totalOf(target);
         const sTotal = await totalOf(source);
+        const own = await expectBillAddsUp(h, target);
+        const ownBase = own.tableCents + own.itemsCents;
         expect(sTotal, tag).toBeGreaterThan(0);
 
         await combine(target, source);
         const after = await getSession(h, target);
-        expect(after.total_cents, tag).toBe(tTotal + sTotal);
+        // One discount off the whole: the bill's own lines and what the other bill brought.
+        const discount = await discountFor(target, ownBase + sTotal);
+        expect(after.discount_cents, tag).toBe(discount);
+        expect(after.total_cents, tag).toBe(ownBase + sTotal - discount);
+        // Without a discount, the total after is the total before plus the other bill's total.
+        if (own.discountCents === 0) expect(after.total_cents, tag).toBe(tTotal + sTotal);
+        // With one, what was taken off and what is left still add up to what the two came to.
+        expect((after.total_cents ?? 0) + after.discount_cents, tag).toBe(tTotal + own.discountCents + sTotal);
         expect(after.combined_cents, tag).toBe(sTotal);
-        expect(await snap(target, "checkout_attempt"), tag).toEqual({ ...targetBefore, combined_cents: sTotal, total_cents: tTotal + sTotal });
+        expect(await snap(target, "checkout_attempt"), tag).toEqual({ ...targetBefore, combined_cents: sTotal, discount_cents: discount, total_cents: ownBase + sTotal - discount });
         expect(await snap(source, "current_table_id"), tag).toEqual({ ...sourceBefore, status: "combined", combined_into: target });
         await expectBillAddsUp(h, target);
         await expectBillAddsUp(h, source);
@@ -376,73 +397,253 @@ describe("C1. putting a bill on another", () => {
     expect(n).toBe(16);
   });
 
-  it("a discount belongs to the lines of the bill that carries it: the other bill's money is never discounted again", async () => {
-    const { actor, managerActor, manager } = h.staff;
+  it("a discount on the bill that stays comes off the whole of it, bills put on it included; the bill put on arrives already worked out", async () => {
+    const { actor } = h.staff;
     const target = await tableBill({ table: "Table 1", minutes: 60 }); // 2500
     const source = await tableBill({ table: "Table 2", minutes: 60, discount: "D_10" }); // 2250
+    const sourceRow = await snap(source, "current_table_id", "status", "combined_into");
     await combine(target, source);
     expect(await getSession(h, target)).toMatchObject({ discount_cents: 0, total_cents: 4750 });
 
-    // A percentage on the target comes off its own 2500 only.
+    // 10% of 2500 + 2250 = 4750 is $4.75; the other bill's own $2.50 off is not undone.
     await setDiscount(actor, null, target, { discountId: "D_10" });
-    expect(await getSession(h, target)).toMatchObject({ discount_id: "D_10", discount_cents: 250, combined_cents: 2250, total_cents: 4500 });
+    expect(await getSession(h, target)).toMatchObject({ discount_id: "D_10", discount_cents: 475, combined_cents: 2250, total_cents: 4275 });
     await expectBillAddsUp(h, target);
-    // An item added to the target moves the percentage by 10% of the item and no more.
-    const coke = (await addItem(actor, target, "VAR_COKE", 2)).itemId; // + 900, − 90
-    expect(await getSession(h, target)).toMatchObject({ items_cents: 900, discount_cents: 340, total_cents: 4500 + 810 });
+    // An item on the target moves the discount by 10% of it.
+    const coke = (await addItem(actor, target, "VAR_COKE", 2)).itemId; // + 900
+    expect(await getSession(h, target)).toMatchObject({ items_cents: 900, discount_cents: 565, total_cents: 5650 - 565 });
     await expectBillAddsUp(h, target);
     await removeItem(actor, target, coke);
-    expect(await getSession(h, target)).toMatchObject({ discount_cents: 250, total_cents: 4500 });
-    // A typed-in amount off, bigger than the bill's own lines, takes those and stops: it never eats into the other bill.
-    await setDiscount(managerActor, manager, target, { custom: { name: "Mates", kind: "amount", value: 200_000 } });
-    expect(await getSession(h, target)).toMatchObject({ discount_cents: 2500, combined_cents: 2250, total_cents: 2250 });
-    await expectBillAddsUp(h, target);
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 475, total_cents: 4275 });
+    // Taking the discount off is the plain sum again.
     await removeDiscount(actor, target);
     expect(await getSession(h, target)).toMatchObject({ discount_cents: 0, total_cents: 4750 });
     await expectBillAddsUp(h, target);
     // The bill that was put on is the same through all of it.
+    expect({ ...(await snap(source, "current_table_id", "status", "combined_into")) }).toEqual(sourceRow);
     expect(await getSession(h, source)).toMatchObject({ discount_cents: 250, total_cents: 2250, status: "combined" });
   });
 
-  it("a bill discounted to nothing can still take other bills, and what it owes is what they brought", async () => {
+  it("10% on a $25 bill and another $25 bill put on it: $5.00 off the $50.00, so $45.00, not $47.50; the same either order round", async () => {
+    const { actor } = h.staff;
+    // The discount first, then the bill.
+    const a = await tableBill({ table: "Table 1", minutes: 60, discount: "D_10" });
+    const b = await tableBill({ table: "Table 2", minutes: 60 });
+    expect(await totalOf(a)).toBe(2250);
+    await combine(a, b);
+    expect(await getSession(h, a)).toMatchObject({ discount_cents: 500, combined_cents: 2500, total_cents: 4500 });
+    await expectBillAddsUp(h, a);
+
+    // The bill first, then the discount.
+    const c = await tableBill({ table: "Table 3", minutes: 60 });
+    const d = await tableBill({ table: "Table 4", minutes: 60 });
+    await combine(c, d);
+    expect(await getSession(h, c)).toMatchObject({ discount_cents: 0, total_cents: 5000 });
+    await setDiscount(actor, null, c, { discountId: "D_10" });
+    expect(await getSession(h, c)).toMatchObject({ discount_cents: 500, combined_cents: 2500, total_cents: 4500 });
+    await expectBillAddsUp(h, c);
+    // Taking the bill off puts the bill back to what it was alone, and the discount with it.
+    await uncombine(d);
+    expect(await getSession(h, c)).toMatchObject({ discount_cents: 250, combined_cents: 0, total_cents: 2250 });
+    await expectBillAddsUp(h, c);
+  });
+
+  it("a percentage that doesn't divide evenly is rounded once, on the whole, half up", async () => {
+    const { actor } = h.staff;
+    // 12.5% of 2500 + 3542 = 6042 is 755.25: $7.55 off. Taken bill by bill it would be 313 + 443 = 756.
+    const a = await tableBill({ table: "Table 1", minutes: 60, discount: "D_125" });
+    const b = await tableBill({ table: "Table 2", minutes: 85 });
+    expect(await getSession(h, a)).toMatchObject({ discount_cents: 313 });
+    await combine(a, b);
+    expect(await getSession(h, a)).toMatchObject({ discount_cents: 755, total_cents: 6042 - 755 });
+    await expectBillAddsUp(h, a);
+
+    // 10% of 2500 + 255 = 2755 is exactly 275.5: half goes up to $2.76.
+    const c = await tableBill({ table: "Table 3", minutes: 60, discount: "D_10" });
+    const d = await counterBill({ custom: 255 });
+    await combine(c, d);
+    expect(await getSession(h, c)).toMatchObject({ discount_cents: 276, total_cents: 2755 - 276 });
+    await expectBillAddsUp(h, c);
+
+    // 12.5% of 1 + 2500 = 2501 is 312.625: rounds up to 313, and 12.5% of 2500 + 3 is 312.875 → 313.
+    const e = await counterBill({ custom: 2500 });
+    await setDiscount(actor, null, e, { discountId: "D_125" });
+    const f = await counterBill({ custom: 1 });
+    await combine(e, f);
+    expect(await getSession(h, e)).toMatchObject({ discount_cents: 313, total_cents: 2501 - 313 });
+    await expectBillAddsUp(h, e);
+  });
+
+  it("an amount off bigger than the bill's own lines takes its full value once a bill is on it, and is capped again when the bill comes off", async () => {
+    const { managerActor, manager } = h.staff;
+    const target = await tableBill({ table: "Table 1", minutes: 60 }); // 2500
+    const source = await tableBill({ table: "Table 2", minutes: 60 }); // 2500
+    await setDiscount(managerActor, manager, target, { custom: { name: "Mates", kind: "amount", value: 3000 } });
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 2500, total_cents: 0 });
+
+    await combine(target, source);
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 3000, combined_cents: 2500, total_cents: 2000 });
+    await expectBillAddsUp(h, target);
+    const [row] = await audits(h, target, "session.combine");
+    expect(row.before).toMatchObject({ discount_cents: 2500, total_cents: 0 });
+    expect(row.after).toMatchObject({ discount_cents: 3000, total_cents: 2000 });
+
+    await uncombine(source);
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 2500, combined_cents: 0, total_cents: 0 });
+    await expectBillAddsUp(h, target);
+    const [off] = await audits(h, target, "session.uncombine");
+    expect(off.before).toMatchObject({ discount_cents: 3000, total_cents: 2000 });
+    expect(off.after).toMatchObject({ discount_cents: 2500, total_cents: 0 });
+    // Bigger than the whole is capped at the whole.
+    await combine(target, source);
+    await setDiscount(managerActor, manager, target, { custom: { name: "Mates", kind: "amount", value: 200_000 } });
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 5000, total_cents: 0 });
+    await expectBillAddsUp(h, target);
+  });
+
+  it("a bill discounted 100% makes the whole of it nothing to pay, and closing it pays the bills on it with it", async () => {
     const { actor } = h.staff;
     const target = await tableBill({ table: "Table 1", minutes: 60 });
     await setDiscount(actor, null, target, { discountId: "D_ALL" });
     expect(await totalOf(target)).toBe(0);
     const source = await tableBill({ table: "Table 2", minutes: 60, coke: 1 }); // 2950
     await combine(target, source);
-    expect(await getSession(h, target)).toMatchObject({ discount_cents: 2500, combined_cents: 2950, total_cents: 2950 });
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 5450, combined_cents: 2950, total_cents: 0 });
     await expectBillAddsUp(h, target);
-    expect(await payCard(target)).toMatchObject({ kind: "paid", amountCents: 2950 });
+
+    expect(await payCash(target)).toMatchObject({ kind: "paid", amountCents: 0 });
+    const [paid] = await audits(h, target, "session.mark_paid");
+    expect(paid.after).toMatchObject({ nothing_to_pay: true, settled_cents: 0 });
+    expect(await records(target)).toHaveLength(0);
     await expectPaidWith(target, [source]);
+    // The bill put on keeps its own figures: it was worth $29.50 on its own.
+    expect(await getSession(h, source)).toMatchObject({ total_cents: 2950, settled_cents: 0 });
   });
 
-  it("several bills on one: each adds its own total, and taking them off in any order is exact", async () => {
-    const target = await tableBill({ table: "Table 1", minutes: 60, coke: 1, discount: "D_10" });
-    const before = await snap(target, "checkout_attempt");
-    const a = await tableBill({ table: "Table 2", minutes: 85, discount: "D_125" });
-    const b = await counterBill({ chips: 2, water: 1 });
-    const c = await tableBill({ table: "Table 3", minutes: 30, coke: 1 });
-    const own = await totalOf(target);
-    let owed = own;
-    for (const id of [a, b, c]) {
-      owed += await totalOf(id);
-      await combine(target, id);
-      expect(await totalOf(target)).toBe(owed);
-      await expectBillAddsUp(h, target);
-    }
-    expect((await getSession(h, target)).combined_cents).toBe(owed - own);
-    expect((await getSession(h, target)).checkout_attempt).toBe(3);
+  it("several bills on one: each one added or taken off works the discount out again on the new whole, in any order", async () => {
+    // 60 minutes + a Coke, 10% off: its own lines are 2950.
+    const lines = 2950;
+    const runOne = async (tables: [string, string, string], addOrder: number[], takeOrder: number[]) => {
+      const target = await tableBill({ table: tables[0], minutes: 60, coke: 1, discount: "D_10" });
+      const before = await snap(target, "checkout_attempt");
+      const bills = [
+        await tableBill({ table: tables[1], minutes: 85, discount: "D_125" }), // 3099
+        await counterBill({ chips: 2, water: 1 }), // 1500
+        await tableBill({ table: tables[2], minutes: 30, coke: 1 }), // 1700
+      ];
+      const amounts = [3099, 1500, 1700];
+      for (const [i, id] of bills.entries()) expect(await totalOf(id)).toBe(amounts[i]);
+      let brought = 0;
+      const expectWhole = async (tag: string) => {
+        const t = await getSession(h, target);
+        const discount = discountOn("percent", 1000, lines + brought);
+        expect(t, tag).toMatchObject({ combined_cents: brought, discount_cents: discount, total_cents: lines + brought - discount });
+        await expectBillAddsUp(h, target);
+      };
+      for (const i of addOrder) {
+        await combine(target, bills[i]);
+        brought += amounts[i];
+        await expectWhole(`added ${i}`);
+      }
+      expect((await getSession(h, target)).checkout_attempt).toBe(3);
+      const whole = await getSession(h, target);
+      for (const i of takeOrder) {
+        await uncombine(bills[i]);
+        brought -= amounts[i];
+        await expectWhole(`took off ${i}`);
+        await expectBillAddsUp(h, bills[i]);
+        expect((await getSession(h, bills[i])).total_cents).toBe(amounts[i]);
+      }
+      expect(await snap(target, "checkout_attempt")).toEqual(before);
+      expect((await getSession(h, target)).checkout_attempt).toBe(6);
+      return whole;
+    };
+    // Together: 2950 + 6299 = 9249; 10% is 924.9, so $9.25 off.
+    const one = await runOne(["Table 1", "Table 2", "Table 3"], [0, 1, 2], [1, 2, 0]);
+    expect(one).toMatchObject({ discount_cents: 925, total_cents: 9249 - 925 });
+    const two = await runOne(["Table 4", "Table 5", "Table 6"], [2, 0, 1], [0, 2, 1]);
+    // What it comes to doesn't depend on the order they went on in.
+    expect({ d: two.discount_cents, t: two.total_cents }).toEqual({ d: one.discount_cents, t: one.total_cents });
+  });
 
-    for (const id of [b, c, a]) {
-      owed -= await totalOf(id);
-      await uncombine(id);
-      expect(await totalOf(target)).toBe(owed);
-      await expectBillAddsUp(h, target);
-      await expectBillAddsUp(h, id);
-    }
-    expect(await snap(target, "checkout_attempt")).toEqual(before);
-    expect((await getSession(h, target)).checkout_attempt).toBe(6);
+  it("an item added or taken off the bill, and a manager's change of times, work the discount out again on the whole", async () => {
+    const { actor, managerActor, manager } = h.staff;
+    const target = await tableBill({ table: "Table 1", minutes: 60, discount: "D_10" }); // 2500, 10%
+    const source = await tableBill({ table: "Table 2", minutes: 60 }); // 2500
+    await combine(target, source);
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 500, total_cents: 4500 });
+
+    const coke = (await addItem(actor, target, "VAR_COKE", 2)).itemId; // 5900 → 590
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 590, total_cents: 5310 });
+    await expectBillAddsUp(h, target);
+    await removeItem(actor, target, coke);
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 500, total_cents: 4500 });
+    await addCustomItem(actor, target, "Chalk", 255); // 5255 → 525.5 → 526
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 526, total_cents: 5255 - 526 });
+    const [chalk] = (await getItems(h, target)).filter((i) => !i.removed_at);
+    await removeItem(actor, target, chalk.id);
+
+    // 45 minutes is $18.75: 1875 + 2500 = 4375, 10% is 437.5 → $4.38.
+    const [iv] = await getIntervals(h, target);
+    const edited = await editTimes(managerActor, manager, target, "Timer left running", [{ id: iv.id, startedAt: at(0), endedAt: at(45) }], at(120));
+    expect(edited.totalCents).toBe(4375 - 438);
+    expect(await getSession(h, target)).toMatchObject({ billed_minutes: 45, discount_cents: 438, total_cents: 4375 - 438 });
+    await expectBillAddsUp(h, target);
+    expect(await getSession(h, source)).toMatchObject({ total_cents: 2500, status: "combined" });
+  });
+
+  it("a bill with its own discount on a bill with one: the target's takes its share of what the other came to after its own", async () => {
+    const target = await tableBill({ table: "Table 1", minutes: 60, discount: "D_10" }); // 2250
+    const source = await tableBill({ table: "Table 2", minutes: 85, discount: "D_125" }); // 3542 − 443 = 3099
+    const sourceBefore = await snap(source, "current_table_id");
+    await combine(target, source);
+    // 10% of 2500 + 3099 = 5599 is 559.9: $5.60 off.
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 560, combined_cents: 3099, total_cents: 5599 - 560 });
+    await expectBillAddsUp(h, target);
+    // The other bill's row is exactly as it was.
+    expect(await snap(source, "current_table_id")).toEqual({ ...sourceBefore, status: "combined", combined_into: target });
+    expect(await getSession(h, source)).toMatchObject({ discount_id: "D_125", discount_cents: 443, total_cents: 3099 });
+    await uncombine(source);
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 250, total_cents: 2250 });
+    expect(await snap(source, "current_table_id")).toEqual(sourceBefore);
+  });
+
+  it("a bill split after others were put on it shares out the discounted whole", async () => {
+    const { actor } = h.staff;
+    const target = await tableBill({ table: "Table 1", minutes: 60, discount: "D_10" });
+    const source = await tableBill({ table: "Table 2", minutes: 60 });
+    await combine(target, source); // 5000 − 500 = 4500
+    const { partIds } = await splitBill(actor, target, { ways: 3 }, at(61));
+    expect(partIds).toHaveLength(2);
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 500, combined_cents: 2500, split_off_cents: 3000, total_cents: 1500 });
+    for (const p of partIds) expect(await getSession(h, p)).toMatchObject({ kind: "part", total_cents: 1500 });
+    const family = await expectFamilyAddsUp(h, target);
+    expect(family.parent).toMatchObject({ discountCents: 500, combinedCents: 2500, splitOffCents: 3000, totalCents: 1500 });
+    // What is owed across the bill and its parts is what the whole came to.
+    expect(1500 + 1500 + 1500).toBe(4500);
+
+    // The bill can't come off now: the 10% would shrink to $2.50 and leave less than was split off.
+    await conflicts(uncombine(source), /less on this bill than has been split off/);
+    expect(await getSession(h, source)).toMatchObject({ status: "combined" });
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 500, total_cents: 1500 });
+  });
+
+  it("a bill with more split off it than its own lines hold can be voided, and the bills on it are written off with it; with room, they come off first", async () => {
+    const { actor, managerActor, manager } = h.staff;
+    const roomy = await tableBill({ table: "Table 1", minutes: 60, discount: "D_10" });
+    const one = await tableBill({ table: "Table 2", minutes: 60 });
+    await combine(roomy, one);
+    await conflicts(voidSession(managerActor, manager, roomy, "Walked out", at(70)), /Take them off first/);
+
+    const tight = await tableBill({ table: "Table 3", minutes: 60, discount: "D_10" }); // own lines worth 2250
+    const two = await tableBill({ table: "Table 4", minutes: 60 });
+    await combine(tight, two); // 5000 − 500 = 4500
+    await splitBill(actor, tight, { amountCents: 3000 }, at(61)); // more than the 2250 its own lines are worth
+    expect(await totalOf(tight)).toBe(1500);
+    expect(await voidSession(managerActor, manager, tight, "Walked out", at(70))).toEqual({ kind: "voided" });
+    expect(await getSession(h, tight)).toMatchObject({ status: "void" });
+    expect(await getSession(h, two)).toMatchObject({ status: "void", combined_into: tight, void_reason: "Walked out" });
+    expect((await audits(h, two, "session.void_combined")).length).toBe(1);
   });
 
   it("a bill taken off one can go on another, and can then take bills of its own", async () => {
@@ -776,7 +977,8 @@ describe("C3. a bill on another bill, and the bill it is on", () => {
     let attempt = (await getSession(h, target)).checkout_attempt;
 
     await setDiscount(actor, null, target, { discountId: "D_125" });
-    expect(await getSession(h, target)).toMatchObject({ discount_cents: 313, total_cents: 2500 - 313 + 2655, checkout_attempt: ++attempt });
+    // 12.5% of the whole: 2500 + 2655 = 5155 is $6.44 off.
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 644, total_cents: 5155 - 644, checkout_attempt: ++attempt });
     await expectBillAddsUp(h, target);
     const water = (await addItem(actor, target, "VAR_WATER", 2)).itemId;
     await addCustomItem(actor, target, "Chalk", 250);
@@ -1333,7 +1535,7 @@ describe("C7. the daily summary with combined bills", () => {
     return sessionId;
   };
 
-  it("a day's figures are the same with the bills combined as apart; unpaid and paid show the one bill for the whole amount", async () => {
+  it("combining moves nothing but the extra discount the bill that stays takes; unpaid and paid show the one bill for the whole amount", async () => {
     const { actor } = h.staff;
     const target = await run("Table 1", "2026-11-20T09:00:00", "2026-11-20T10:00:00", { coke: 2, discount: "D_10" }); // 3400 − 340 = 3060
     const a = await run("Table 2", "2026-11-20T09:30:00", "2026-11-20T11:00:00", { water: 1, discount: "D_125" }); // 3750 + 300 − 506 = 3544
@@ -1349,17 +1551,19 @@ describe("C7. the daily summary with combined bills", () => {
     await combine(target, b);
 
     const day = await getSummary("2026-11-20");
-    // Billed is the same: every bill is counted for what is its own.
-    expect(day.sessions).toEqual(apart.sessions);
+    // Every bill is still counted for what is its own. The one thing that moves is the discount: 10% of the
+    // whole 3400 + 3544 + 852 = 7796 is $7.80, where it was $3.40 on the 3400, so $4.40 more is off.
+    const combinedDay = { ...apart.sessions, billedCents: 7456 - 440, discountCents: 846 + 440 };
+    expect(day.sessions).toEqual(combinedDay);
     expect(day.itemsSold).toEqual(apart.itemsSold);
     const t = day.sessions;
     expect(t.tableCents + t.itemsCents - t.discountCents - t.writtenOffCents).toBe(t.billedCents);
     expect(t.tableCents).toBe(2500 + 3750); // real table time, not what the bills brought
-    expect(t.billedCents).toBe(7456);
+    expect(t.billedCents).toBe(7016);
     // Unpaid: the one bill, for the whole amount.
     expect(day.unpaid.count).toBe(1);
-    expect(day.unpaid.cents).toBe(7456);
-    expect(day.unpaid.items.map((r) => [r.id, r.kind, r.tableNames, r.billedMinutes, r.totalCents])).toEqual([[target, "table", "Table 1", 60, 7456]]);
+    expect(day.unpaid.cents).toBe(7016);
+    expect(day.unpaid.items.map((r) => [r.id, r.kind, r.tableNames, r.billedMinutes, r.totalCents])).toEqual([[target, "table", "Table 1", 60, 7016]]);
     expect(JSON.stringify(day.unpaid)).not.toContain(a);
     expect(day.paidItems).toEqual([]);
     expect(day.outstandingOlder).toEqual({ count: 0, cents: 0 });
@@ -1367,12 +1571,12 @@ describe("C7. the daily summary with combined bills", () => {
     // Paid: one payment for the whole amount, listed once.
     await markPaid(actor, target, "cash", { cardConfirmed: false }, local("2026-11-20T12:00:00"));
     const paid = await getSummary("2026-11-20");
-    expect(paid.sessions).toEqual(apart.sessions);
+    expect(paid.sessions).toEqual(combinedDay);
     expect(paid.unpaid).toMatchObject({ count: 0, cents: 0, items: [] });
-    expect(paid.paid.cash).toMatchObject({ count: 1, cents: cashDueCents(7456) });
+    expect(paid.paid.cash).toMatchObject({ count: 1, cents: cashDueCents(7016) });
     expect(paid.paid.card).toEqual({ count: 0, cents: 0 });
-    expect(paid.paidItems.map((p) => [p.id, p.kind, p.method, p.totalCents, p.settledCents])).toEqual([[target, "table", "cash", 7456, cashDueCents(7456)]]);
-    expect(paid.squareCashOutstanding).toEqual({ count: 1, cents: cashDueCents(7456), failed: 0 });
+    expect(paid.paidItems.map((p) => [p.id, p.kind, p.method, p.totalCents, p.settledCents])).toEqual([[target, "table", "cash", 7016, cashDueCents(7016)]]);
+    expect(paid.squareCashOutstanding).toEqual({ count: 1, cents: cashDueCents(7016), failed: 0 });
     const paidBills = paid.paidItems.reduce((n, p) => n + (p.totalCents ?? 0), 0);
     expect(paidBills + paid.unpaid.cents).toBe(paid.sessions.billedCents);
     expect(() => JSON.stringify(paid)).not.toThrow();
@@ -1380,8 +1584,8 @@ describe("C7. the daily summary with combined bills", () => {
     // Reversed, they are unpaid again, as one.
     await reverse(target);
     const back = await getSummary("2026-11-20");
-    expect(back.sessions).toEqual(apart.sessions);
-    expect(back.unpaid.items.map((r) => [r.id, r.totalCents])).toEqual([[target, 7456]]);
+    expect(back.sessions).toEqual(combinedDay);
+    expect(back.unpaid.items.map((r) => [r.id, r.totalCents])).toEqual([[target, 7016]]);
     expect(back.paidItems).toEqual([]);
     expect(back.paid.cash).toMatchObject({ count: 0, cents: 0 });
   });
@@ -1458,31 +1662,59 @@ describe("C7. the daily summary with combined bills", () => {
     expect(twoAfter.paidItems.map((p) => [p.id, p.totalCents])).toEqual([[target, 6405]]);
   });
 
-  it("the other way round: a bill closed on the second day put on one closed on the first", async () => {
+  it("the other way round: a bill closed on the second day put on a discounted one closed on the first", async () => {
     const { actor } = h.staff;
     const target = await run("Table 1", "2026-11-20T10:00:00", "2026-11-20T11:30:00", { discount: "D_125" }); // 3750 − 469 = 3281
     const source = await run("Table 2", "2026-11-21T10:00:00", "2026-11-21T11:00:00", { water: 1 }); // 2800
     expect(await totalOf(target)).toBe(3281);
     const dayOneBefore = (await getSummary("2026-11-20")).sessions;
     const dayTwoBefore = (await getSummary("2026-11-21")).sessions;
+    expect(dayOneBefore).toEqual({ count: 1, billedMinutes: 90, billedCents: 3281, tableCents: 3750, itemsCents: 0, discountCents: 469, writtenOffCents: 0 });
 
+    // 12.5% of the whole 3750 + 2800 = 6550 is 818.75: $8.19 off, so 5731 is owed.
     await combine(target, source);
+    expect(await totalOf(target)).toBe(5731);
+    const one = await getSummary("2026-11-20");
+    const two = await getSummary("2026-11-21");
+    // The second day is as it was. The first day's bill is counted for its own 3750 less the whole discount.
+    expect(two.sessions).toEqual(dayTwoBefore);
+    expect(dayTwoBefore).toEqual({ count: 1, billedMinutes: 60, billedCents: 2800, tableCents: 2500, itemsCents: 300, discountCents: 0, writtenOffCents: 0 });
+    expect(one.sessions).toEqual({ count: 1, billedMinutes: 90, billedCents: 2931, tableCents: 3750, itemsCents: 0, discountCents: 819, writtenOffCents: 0 });
+    for (const s of [one.sessions, two.sessions]) {
+      expect(s.tableCents).toBeGreaterThanOrEqual(0);
+      expect(s.billedCents).toBeGreaterThanOrEqual(0);
+      expect(s.tableCents + s.itemsCents - s.discountCents - s.writtenOffCents).toBe(s.billedCents);
+    }
+    // Still unpaid on the first day, for the whole amount; on the second it is older money.
+    expect(one.unpaid.items.map((r) => [r.id, r.totalCents])).toEqual([[target, 5731]]);
+    expect(two.unpaid).toMatchObject({ count: 0, cents: 0 });
+    expect(two.outstandingOlder).toEqual({ count: 1, cents: 5731 });
+    await markPaid(actor, target, "cash", { cardConfirmed: false }, local("2026-11-21T12:00:00"));
+    expect((await getSummary("2026-11-20")).sessions).toEqual(one.sessions);
+    expect((await getSummary("2026-11-21")).sessions).toEqual(dayTwoBefore);
+  });
+
+  it("a bill closed on the first day put on a discounted one closed on the second", async () => {
+    const { actor } = h.staff;
+    const source = await run("Table 2", "2026-11-20T10:00:00", "2026-11-20T11:00:00", { water: 1 }); // 2800
+    const target = await run("Table 1", "2026-11-21T10:00:00", "2026-11-21T11:30:00", { discount: "D_10" }); // 3750 − 375 = 3375
+    const dayOneBefore = (await getSummary("2026-11-20")).sessions;
+    await combine(target, source);
+    // 10% of 3750 + 2800 = 6550 is $6.55 off: 5895 owed, of which the day's own bill is 3095.
+    expect(await getSession(h, target)).toMatchObject({ discount_cents: 655, total_cents: 5895 });
     const one = await getSummary("2026-11-20");
     const two = await getSummary("2026-11-21");
     expect(one.sessions).toEqual(dayOneBefore);
-    expect(two.sessions).toEqual(dayTwoBefore);
-    expect(dayTwoBefore).toEqual({ count: 1, billedMinutes: 60, billedCents: 2800, tableCents: 2500, itemsCents: 300, discountCents: 0, writtenOffCents: 0 });
+    expect(two.sessions).toEqual({ count: 1, billedMinutes: 90, billedCents: 3095, tableCents: 3750, itemsCents: 0, discountCents: 655, writtenOffCents: 0 });
     for (const s of [one.sessions, two.sessions]) {
       expect(s.tableCents).toBeGreaterThanOrEqual(0);
       expect(s.tableCents + s.itemsCents - s.discountCents - s.writtenOffCents).toBe(s.billedCents);
     }
-    // Still unpaid on the first day, for the whole amount; on the second it is older money.
-    expect(one.unpaid.items.map((r) => [r.id, r.totalCents])).toEqual([[target, 3281 + 2800]]);
-    expect(two.unpaid).toMatchObject({ count: 0, cents: 0 });
-    expect(two.outstandingOlder).toEqual({ count: 1, cents: 6081 });
-    await markPaid(actor, target, "cash", { cardConfirmed: false }, local("2026-11-21T12:00:00"));
-    expect((await getSummary("2026-11-20")).sessions).toEqual(dayOneBefore);
-    expect((await getSummary("2026-11-21")).sessions).toEqual(dayTwoBefore);
+    expect(one.unpaid).toMatchObject({ count: 0, cents: 0 });
+    expect(two.unpaid.items.map((r) => [r.id, r.totalCents])).toEqual([[target, 5895]]);
+    await markPaid(actor, target, "card", { cardConfirmed: true }, local("2026-11-21T12:00:00"));
+    expect((await getSummary("2026-11-21")).paid.card).toEqual({ count: 1, cents: 5895 });
+    expect((await getSummary("2026-11-20")).paid.card).toEqual({ count: 0, cents: 0 });
   });
 });
 
@@ -1495,7 +1727,7 @@ describe("C8. a bill with others on it in Square", () => {
     await h.sql`update public.catalog_state set table_hire_variation_id = 'VAR_TABLE_HIRE'`;
   });
 
-  /** Table 1 with a Coke and 10% off, with Table 2 (12.5% off) and a counter sale on it. */
+  /** Table 1 with a Coke and 10% off, with Table 2 (12.5% off) and a counter sale on it. 10% comes off all of it. */
   async function build() {
     const target = await tableBill({ table: "Table 1", minutes: 60, coke: 1, discount: "D_10" }); // 2950 − 295
     const a = await tableBill({ table: "Table 2", minutes: 85, discount: "D_125" }); // 3542 − 443 = 3099
@@ -1504,7 +1736,8 @@ describe("C8. a bill with others on it in Square", () => {
     await combine(target, b);
     const coke = (await getItems(h, target))[0].id;
     expect(await totalOf(a)).toBe(3099);
-    expect(await totalOf(target)).toBe(2655 + 3099 + 852);
+    // 10% of the whole 2950 + 3099 + 852 = 6901 is $6.90 (the other bills arrive already discounted: 12.5% on one).
+    expect(await totalOf(target)).toBe(6901 - 690);
     return { target, a, b, coke };
   }
 
@@ -1515,7 +1748,7 @@ describe("C8. a bill with others on it in Square", () => {
     { uid: `c-${b}`, catalogObjectId: null, name: "Counter sale", quantity: 1, basePriceCents: 852, note: null },
   ];
 
-  it("card: the bill's own table hire and items, its own discount, then one ad hoc line for each bill on it, named after it", async () => {
+  it("card: the bill's own table hire and items, one discount off the whole, then one ad hoc line for each bill on it, named after it", async () => {
     const { actor } = h.staff;
     const { target, a, b, coke } = await build();
     const total = await totalOf(target);
@@ -1527,7 +1760,7 @@ describe("C8. a bill with others on it in Square", () => {
     const note = order.lines[0].note;
     expect(note).toMatch(/^Table 1 · .* · with Table 2, Counter sale$/);
     expect(order.lines).toEqual(expectedLines(target, a, b, coke, note));
-    expect(order.discount).toEqual({ uid: "discount", name: "Members 10%", amountCents: 295 });
+    expect(order.discount).toEqual({ uid: "discount", name: "Members 10%", amountCents: 690 });
     // What Square is asked to charge is the bill.
     const lines = order.lines.reduce((n, l) => n + l.basePriceCents * l.quantity, 0);
     expect(lines - (order.discount?.amountCents ?? 0)).toBe(total);
@@ -1547,13 +1780,13 @@ describe("C8. a bill with others on it in Square", () => {
     const stored = rec.order_lines as { lines: { note: string | null }[]; discount: unknown };
     const note = stored.lines[0].note;
     expect(note).toMatch(/ · with Table 2, Counter sale$/);
-    expect(stored).toEqual({ lines: expectedLines(target, a, b, coke, note), discount: { uid: "discount", name: "Members 10%", amountCents: 295 } });
+    expect(stored).toEqual({ lines: expectedLines(target, a, b, coke, note), discount: { uid: "discount", name: "Members 10%", amountCents: 690 } });
     expect(rec.note).toBe(note);
 
     expect(await pushCashRecords()).toBe(1);
     expect(h.gateway.orders).toHaveLength(1);
     expect(h.gateway.orders[0].lines).toEqual(expectedLines(target, a, b, coke, note));
-    expect(h.gateway.orders[0].discount).toEqual({ uid: "discount", name: "Members 10%", amountCents: 295 });
+    expect(h.gateway.orders[0].discount).toEqual({ uid: "discount", name: "Members 10%", amountCents: 690 });
     expect(h.gateway.cashPayments.map((p) => p.amountCents)).toEqual([cashDueCents(total)]);
     expect((await records(target))[0].state).toBe("recorded");
     expect(await audits(h, target, "square.cash_itemise_failed")).toHaveLength(0);
@@ -1613,7 +1846,7 @@ describe("C8. a bill with others on it in Square", () => {
     const { actor } = h.staff;
     await h.sql`update public.settings set itemise_charges = false`;
     const { target } = await build();
-    expect(await chargeCard(actor, target)).toMatchObject({ kind: "sent", amountCents: 2655 + 3099 + 852 });
+    expect(await chargeCard(actor, target)).toMatchObject({ kind: "sent", amountCents: 6211 });
     expect(h.gateway.orders).toHaveLength(0);
   });
 

@@ -129,7 +129,8 @@ export interface BillFacts {
  *     total_cents = table time + items_cents − discount_cents − split_off_cents + combined_cents     (>= 0)
  *
  * and that each stored term is what its source rows say: items_cents is the live lines,
- * discount_cents is the discount's kind and value applied to table time + items, split_off_cents
+ * discount_cents is the discount's kind and value applied to the whole bill before it (table time
+ * + items + combined_cents), split_off_cents
  * is the parts that still stand, combined_cents is the totals of the bills put on it (waiting on
  * its payment, paid by it, or void with it), and table time is the stored rates run over the stored
  * intervals.
@@ -209,15 +210,17 @@ export async function expectBillAddsUp(h: Harness, id: string): Promise<BillFact
   }
 
   const base = tableCents + itemsCents;
+  // One discount, off the whole bill: its own lines and what the bills put on it brought.
+  const whole = base + s.combined_cents;
   if (s.discount_kind && s.discount_value !== null) {
     expect(s.discount_name, `${tag}: a discount has a name`).toBeTruthy();
     expect(s.discount_by, `${tag}: a discount says who put it on`).toBeTruthy();
     const exact =
       s.discount_kind === "amount"
-        ? Math.min(s.discount_value, base)
-        : Math.min(base, Number((BigInt(base) * BigInt(s.discount_value) * 2n + 10_000n) / 20_000n));
+        ? Math.min(s.discount_value, whole)
+        : Math.min(whole, Number((BigInt(whole) * BigInt(s.discount_value) * 2n + 10_000n) / 20_000n));
     // A no-charge void (nothing on the bill) keeps the discount but takes nothing off.
-    expect(s.discount_cents, `${tag}: discount_cents is the discount applied to table time + items`).toBe(exact);
+    expect(s.discount_cents, `${tag}: discount_cents is the discount applied to table time + items + combined`).toBe(exact);
   } else {
     expect(s.discount_cents, `${tag}: no discount, nothing off`).toBe(0);
   }

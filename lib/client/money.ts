@@ -82,7 +82,7 @@ export type DiscountValueCheck =
 
 /**
  * Checks a typed discount value. A percent is whole or half, up to 100. An amount can't be more
- * than the bill (`baseCents`: table time plus items; null when not known yet).
+ * than the bill (`baseCents`: table time plus items, plus any bills put on it; null when not known yet).
  */
 export function checkDiscountValue(
   kind: "percent" | "amount",

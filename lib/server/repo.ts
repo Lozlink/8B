@@ -109,8 +109,8 @@ export interface SessionRow {
   closed_by: string | null;
   billed_minutes: number | null;
   /**
-   * What is owed on THIS bill once closed: table time + items_cents − discount_cents −
-   * split_off_cents + combined_cents. Only `repriceBill` (sessions.ts) works it out.
+   * What is owed on THIS bill once closed: table time + items_cents + combined_cents −
+   * discount_cents − split_off_cents. Only `repriceBill` (sessions.ts) works it out.
    */
   total_cents: number | null;
   /** Sum of the live (not removed) items on the bill. */
@@ -134,7 +134,7 @@ export interface SessionRow {
   discount_kind: "percent" | "amount" | null;
   /** Basis points (percent) or cents (amount). */
   discount_value: number | null;
-  /** What the discount takes off. 0 while the session is still running. */
+  /** What the discount takes off the whole bill (bills put on it included). 0 while the session is still running. */
   discount_cents: number;
   discount_by: string | null;
   discount_approved_by: string | null;

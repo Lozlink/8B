@@ -22,8 +22,8 @@ import { formatCents } from "@/lib/pricing";
 interface Props {
   session: SessionDTO;
   /**
-   * Table time plus items right now (the live estimate while the table is running), which is what
-   * a discount comes off. Null until it is known.
+   * What a discount comes off: table time plus items right now (the live estimate while the table
+   * is running), plus what any bills put on this one brought. Null until it is known.
    */
   baseCents: number | null;
   /** Reloads the open sheet's detail. The floor is refetched by the request itself. */

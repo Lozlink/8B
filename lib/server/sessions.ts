@@ -176,25 +176,26 @@ export interface BillAmounts {
   splitOffCents: number;
   /** What the bills put on this one brought with them. */
   combinedCents: number;
-  /** tableCents + itemsCents − discountCents − splitOffCents + combinedCents. Never below 0. */
+  /** tableCents + itemsCents + combinedCents − discountCents − splitOffCents. Never below 0. */
   totalCents: number;
 }
 
 /**
  * THE bill identity. Nothing else in the app works out a total:
  *
- *     total = table time + items − discount − split off + combined
+ *     total = table time + items + combined − discount − split off
  *
  * The discount is recomputed here from its kind and value every time, so a percentage follows the
- * bill as items or table time change. It is worked out on the bill's own table time and items
- * only: a bill put on this one arrives already worked out (with its own discount, if it has one)
- * and is added as it is. Refuses (409) anything that would take the total below zero, which can
- * only happen when money has been split off onto parts.
+ * bill as items or table time change, and as other bills are put on it or taken off. It is one
+ * discount off the whole bill: its own table time and items, and the bills put on it at what each
+ * brought. (A bill put on this one arrives already worked out, so a discount of its own is inside
+ * that amount.) Refuses (409) anything that would take the total below zero, which can only happen
+ * when money has been split off onto parts.
  */
 export function billAmounts(s: BillTerms, tableCents: number): BillAmounts {
-  const baseCents = tableCents + s.items_cents;
+  const baseCents = tableCents + s.items_cents + s.combined_cents;
   const discountCents = s.discount_kind && s.discount_value ? discountCentsFor(baseCents, s.discount_kind, s.discount_value) : 0;
-  if (baseCents - discountCents + s.combined_cents - s.split_off_cents < 0) throw conflict(BELOW_SPLIT_MESSAGE);
+  if (baseCents - discountCents - s.split_off_cents < 0) throw conflict(BELOW_SPLIT_MESSAGE);
   // Same function the screens use, so the server and the iPads can't disagree on the arithmetic.
   const t = billTotals(tableCents, [{ unitCents: s.items_cents, quantity: 1, taxed: true }], {
     discountCents,
@@ -957,11 +958,12 @@ const SPLIT_LINE_SUFFIX = "part of a split bill";
  *     it, and no discount line. Deliberate: scaling the lines down, or inventing a "paid
  *     separately" discount, would put figures in the owner's Square reports that never happened.
  *     The app keeps the itemised truth.
- *   - A bill with others put on it: its own lines and discount as usual, then ONE ad hoc line for
- *     each of those bills at what it brought ("Table 5 · 1 h 20 min"). Their items are not
- *     repeated here as catalogue lines: each of those bills is paid with this one and has its own
- *     stock taken off by the app (stock.ts), so Square must not take it a second time through
- *     this order, and a discount of theirs is already inside the amount.
+ *   - A bill with others put on it: its own lines as usual, then ONE ad hoc line for each of
+ *     those bills at what it brought ("Table 5 · 1h 20m"), and the bill's discount as one amount
+ *     off the whole order, those lines included. Their items are not repeated here as catalogue
+ *     lines: each of those bills is paid with this one and has its own stock taken off by the app
+ *     (stock.ts), so Square must not take it a second time through this order, and a discount of
+ *     their own is already inside the amount.
  */
 export async function squareOrderBody(
   tx: Tx,
@@ -2079,11 +2081,15 @@ async function combinedOn(tx: Tx, targetId: string): Promise<CombinedBill[]> {
  * a share of a split bill and whatever its owner bought at the counter. Both must be stopped and
  * awaiting payment.
  *
- * Nothing on either bill is moved or rewritten. `sourceId` keeps its times, items, discount and
- * total; it becomes "combined" (off its table, off the Unpaid list, nothing can be done to it) and
- * its total is added to `targetId` as `combined_cents`. The bill that is paid is therefore exactly
- * the two as they stood, added up: a discount on either still applies to that bill's own lines.
- * `uncombineBill` puts everything back.
+ * Nothing on `sourceId` is moved or rewritten: it keeps its times, items, discount and total. It
+ * becomes "combined" (off its table, off the Unpaid list, nothing can be done to it) and its total
+ * is added to `targetId` as `combined_cents`.
+ *
+ * `targetId` is then re-priced as one bill, and its discount with it: the discount is off the
+ * whole bill, so a percentage on it now takes its share of what `sourceId` brought as well, and an
+ * amount that was capped by a small bill has more to come off. With no discount on `targetId` the
+ * bill to pay is exactly the two as they stood, added up. `uncombineBill` puts everything back,
+ * the discount included.
  *
  * One level only: a bill with others on it can't itself go on another (put each one on directly).
  *
@@ -2161,11 +2167,16 @@ export async function combineBills(actor: Actor, targetIdIn: string, sourceIdIn:
     await tx`
       update public.sessions set status = 'combined', combined_into = ${target.id}, current_table_id = null
       where id = ${source.id}`;
+    // The whole bill is worked out again with the new amount on it, its discount included.
     const after = await repriceBill(tx, { ...target, combined_cents: target.combined_cents + amount }, actor, { changed: true });
-    if (after.totalCents !== before.totalCents + amount) {
-      // Can't happen: the discount and the split are on the bill's own lines, which this doesn't
-      // touch. If it ever did, money would appear or vanish, so nothing is kept.
-      throw new Error(`combining ${source.id} into ${target.id} does not add up: ${after.totalCents} != ${before.totalCents} + ${amount}`);
+    if (after.totalCents + after.discountCents !== before.totalCents + before.discountCents + amount) {
+      // Can't happen: before any discount, the bill is its own lines, less what was split off,
+      // plus what is on it, and only the last of those moved. If it ever did, money would appear
+      // or vanish, so nothing is kept.
+      throw new Error(
+        `combining ${source.id} into ${target.id} does not add up: ` +
+          `${after.totalCents} + ${after.discountCents} != ${before.totalCents} + ${before.discountCents} + ${amount}`,
+      );
     }
 
     const onto = await billLabel(tx, target, before.intervals);
@@ -2174,8 +2185,19 @@ export async function combineBills(actor: Actor, targetIdIn: string, sourceIdIn:
       action: "session.combine",
       entity: "session",
       entityId: target.id,
-      before: { total_cents: before.totalCents, combined_cents: target.combined_cents },
-      after: { bill_id: source.id, label: what, amount_cents: amount, combined_cents: after.combinedCents, total_cents: after.totalCents },
+      before: {
+        total_cents: before.totalCents,
+        combined_cents: target.combined_cents,
+        discount_cents: target.discount_kind ? before.discountCents : undefined,
+      },
+      after: {
+        bill_id: source.id,
+        label: what,
+        amount_cents: amount,
+        combined_cents: after.combinedCents,
+        discount_cents: target.discount_kind ? after.discountCents : undefined,
+        total_cents: after.totalCents,
+      },
     });
     await audit(tx, {
       ...by(actor),
@@ -2228,8 +2250,8 @@ export async function uncombineBill(actor: Actor, sourceId: string): Promise<voi
     }
 
     await tx`update public.sessions set status = 'awaiting_payment', combined_into = null where id = ${source.id}`;
-    // Refused (nothing is kept) if shares split off the other bill since would be left with more
-    // than it holds.
+    // The other bill is worked out again without it, its discount included. Refused (nothing is
+    // kept) if shares split off that bill since would be left with more than it holds.
     const after = await repriceBill(tx, { ...target, combined_cents: target.combined_cents - amount }, actor, { changed: true });
 
     const what = await billLabel(tx, source);
@@ -2238,8 +2260,19 @@ export async function uncombineBill(actor: Actor, sourceId: string): Promise<voi
       action: "session.uncombine",
       entity: "session",
       entityId: target.id,
-      before: { total_cents: target.total_cents, combined_cents: target.combined_cents },
-      after: { bill_id: source.id, label: what, amount_cents: amount, combined_cents: after.combinedCents, total_cents: after.totalCents },
+      before: {
+        total_cents: target.total_cents,
+        combined_cents: target.combined_cents,
+        discount_cents: target.discount_kind ? target.discount_cents : undefined,
+      },
+      after: {
+        bill_id: source.id,
+        label: what,
+        amount_cents: amount,
+        combined_cents: after.combinedCents,
+        discount_cents: target.discount_kind ? after.discountCents : undefined,
+        total_cents: after.totalCents,
+      },
     });
     await audit(tx, {
       ...by(actor),
@@ -2332,6 +2365,19 @@ async function unsettleCombined(tx: Tx, target: SessionRow, actor: Actor, manage
     done.push(s.id);
   }
   return done;
+}
+
+/**
+ * true when every bill on `s` could be taken back off: its own table time and items, less its
+ * discount worked out on those alone, still cover what has been split off it. That is the bill
+ * `uncombineBill` would leave once the last one came off (and taking them off one at a time never
+ * leaves less on the way there).
+ */
+async function combinedCanComeOff(tx: Tx, s: SessionRow): Promise<boolean> {
+  const bill = await priceBill(tx, s);
+  const own = bill.tableCents + bill.itemsCents;
+  const ownDiscount = s.discount_kind && s.discount_value ? discountCentsFor(own, s.discount_kind, s.discount_value) : 0;
+  return own - ownDiscount - s.split_off_cents >= 0;
 }
 
 /**
@@ -2514,11 +2560,10 @@ export async function voidSession(
     assertCan(s.status, "void");
     // Voiding it would write the bills on it off with it, without anyone having looked at them: they
     // come off first. The one case where they can't is when shares split off this bill have taken
-    // more than its own lines hold (what is left is less than the bills on it brought), and a paid
-    // share can't be merged back. Then this void is the only way to close what is left, and the
-    // bills on it are written off with it.
+    // more than its own lines hold, and a paid share can't be merged back. Then this void is the
+    // only way to close what is left, and the bills on it are written off with it.
     const withCombined = s.combined_cents > 0;
-    if (withCombined && (s.total_cents ?? 0) >= s.combined_cents) {
+    if (withCombined && (await combinedCanComeOff(tx, s))) {
       throw conflict("This bill has other bills on it. Take them off first (they go back to the Unpaid list), then void it.");
     }
     if (s.status === "awaiting_payment") {

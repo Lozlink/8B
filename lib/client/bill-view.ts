@@ -92,7 +92,7 @@ export interface BillViewInput {
 
 /**
  * The bill for a session, whatever its status.
- *   total = table time + items − discount + other bills put on it − paid separately (never below 0)
+ *   total = table time + items + other bills put on it − discount − paid separately (never below 0)
  *
  * Running or paused: table time is the live estimate and the discount is worked out from it with
  * `discountCentsFor` (the server stores 0 until the session stops); `estimate` is true.
@@ -149,9 +149,12 @@ export function billOf(detail: SessionDetailDTO, liveTableCents?: number | null)
   });
 }
 
-/** Table time plus items: what a discount is worked out on and what an amount discount is capped at. */
-export function discountBase(bill: Pick<BillView, "tableCents" | "itemsCents">): number {
-  return bill.tableCents + bill.itemsCents;
+/**
+ * What a discount is worked out on and what an amount discount is capped at: the whole bill before
+ * anything comes off it. Table time plus items, plus what any bills put on it brought.
+ */
+export function discountBase(bill: Pick<BillView, "tableCents" | "itemsCents" | "combinedCents">): number {
+  return bill.tableCents + bill.itemsCents + bill.combinedCents;
 }
 
 // ---------------------------------------------------------------------------

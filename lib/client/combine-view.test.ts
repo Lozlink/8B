@@ -11,7 +11,7 @@ import {
   summaryNote,
   voidNeedsTakeOff,
 } from "./combine-view";
-import { sessionBill } from "./bill-view";
+import { discountBase, sessionBill } from "./bill-view";
 import { makeSession } from "./session-fixture";
 import type { CheckoutDTO, CombinedBillDTO } from "@/lib/domain/types";
 
@@ -183,5 +183,47 @@ describe("voidNeedsTakeOff", () => {
 
   it("but not once shares split off it have taken more than its own lines: they can't come off, so Void is offered", () => {
     expect(voidNeedsTakeOff(makeSession({ totalCents: 1300, splitOffCents: 3000, combinedCents: 1800, combined: [entry()] }))).toBe(false);
+  });
+
+  it("its own lines are judged with the discount worked out on them alone, as taking the bills off would leave it", () => {
+    const tenPercent = { discountId: "d", name: "Members", kind: "percent" as const, value: 1000, byName: "Sam" };
+    // Own table time 2500, 1800 on it: 10% of 4300 = 430 off. 2300 split off, so 1570 is left.
+    const s = makeSession({
+      totalCents: 1570,
+      splitOffCents: 2300,
+      combinedCents: 1800,
+      combined: [entry()],
+      discount: { ...tenPercent, cents: 430 },
+    });
+    expect(sessionBill(s)?.tableCents).toBe(2500);
+    // Taken off, the bill would be 2500 − 250 = 2250: less than the 2300 already split off.
+    expect(voidNeedsTakeOff(s)).toBe(false);
+    // With 2200 split off instead it would still hold, so the bills come off first.
+    expect(voidNeedsTakeOff({ ...s, totalCents: 1670, splitOffCents: 2200 })).toBe(true);
+  });
+});
+
+describe("a discount on a bill with others on it", () => {
+  const tenPercent = { discountId: "d", name: "Members", kind: "percent" as const, value: 1000, byName: "Sam" };
+
+  it("comes off the whole bill: the rows add up, and the next discount would be worked out on the whole", () => {
+    // Table 2500 + Table 5's 2500 on it = 5000, 10% = 500 off.
+    const s = makeSession({
+      totalCents: 4500,
+      combinedCents: 2500,
+      combined: [entry({ amountCents: 2500, gstCents: 227 })],
+      discount: { ...tenPercent, cents: 500 },
+    });
+    const bill = sessionBill(s);
+    expect(bill).toMatchObject({ tableCents: 2500, itemsCents: 0, combinedCents: 2500, discountCents: 500, totalCents: 4500 });
+    expect(bill ? bill.tableCents + bill.itemsCents + bill.combinedCents - bill.discountCents - bill.splitOffCents : null).toBe(4500);
+    expect(bill ? discountBase(bill) : null).toBe(5000);
+    // GST: nine tenths of each side is left. Own 2250 → 205; the other bill's 227 × 2250/2500 → 204.
+    expect(bill?.gstCents).toBe(205 + 204);
+  });
+
+  it("without bills on it the base is table time plus items, as it always was", () => {
+    const bill = sessionBill(makeSession({ totalCents: 2250, discount: { ...tenPercent, cents: 250 } }));
+    expect(bill ? discountBase(bill) : null).toBe(2500);
   });
 });

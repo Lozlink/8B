@@ -614,8 +614,10 @@ export interface BilledRow {
  *
  * A bill counts for what is its own: `total_cents` less `combined_cents`, the money other bills
  * brought when they were put on it. Each of those bills is counted here in its own right, for its
- * own total and on its own business day (it is "combined" or "paid", never void), so putting bills
- * together moves nothing between two bills' figures or two days'.
+ * own total and on its own business day, so the same money is never counted twice. A discount on
+ * the bill they were put on comes off the whole of it, and all of it counts with that bill (in
+ * `cents` and in `discount_cents` alike), so table time + items − discounts still comes to what
+ * was billed.
  */
 export function billedTotals(q: Db, from: Date, to: Date): Promise<BilledRow[]> {
   return q<BilledRow[]>`
