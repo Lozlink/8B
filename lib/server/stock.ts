@@ -211,21 +211,25 @@ export async function applyWebhookCounts(
  * productId → how many are on bills Square's stock hasn't caught up with yet. Staff see Square's
  * count less this. It is advice only and never stops a sale.
  *
- * Per bill it is what the bill says (its live tracked product lines, while it is open or paid) less
+ * Per bill it is what the bill says (its live tracked product lines, while it is open, waiting on
+ * another bill it was put on, or paid) less
  * what Square's stock has had taken off for it (moves that are `done`: Square's own paid orders and
  * adjustments Square has accepted). Summed per product, not clamped per bill, so a reopened bill
  * waiting for its restock nets to zero. A bill counts while it is open, for 2 days after it was
  * paid, and for 2 days after any of its moves last changed. That last bound is what stops a move
  * that failed and was never retried from holding stock back for ever.
  *
- * One query, run on every floor fetch: open bills from `sessions_open_status`, recently paid ones
- * from the index on `settled_at`, recently changed moves from `stock_moves_by_updated`, lines from
+ * One query, run on every floor fetch: open bills from `sessions_open_status` (its own branch, with
+ * exactly that index's three statuses, or the planner reads every bill ever taken), bills waiting on
+ * another from `sessions_combined_into`, recently paid ones from the index on `settled_at`, recently changed moves from `stock_moves_by_updated`, lines from
  * `session_items_by_session`, a bill's moves from the `(session_id, seq)` unique index.
  */
 export async function heldStock(q: Db): Promise<Map<string, number>> {
   const rows = await q<{ product_id: string; held: number }[]>`
     with b as (
       select s.id from public.sessions s where s.status in ('running', 'paused', 'awaiting_payment')
+      union
+      select s.id from public.sessions s where s.combined_into is not null and s.status = 'combined'
       union
       select s.id from public.sessions s, public.catalog_state c
       where c.id and s.status = 'paid' and s.kind <> 'part'
@@ -236,7 +240,7 @@ export async function heldStock(q: Db): Promise<Map<string, number>> {
     wanted as (
       select i.product_id, sum(i.quantity)::int as q
       from b
-      join public.sessions s on s.id = b.id and s.status in ('running', 'paused', 'awaiting_payment', 'paid')
+      join public.sessions s on s.id = b.id and s.status in ('running', 'paused', 'awaiting_payment', 'combined', 'paid')
       join public.session_items i on i.session_id = s.id and i.kind = 'product' and i.removed_at is null
       join public.products p on p.id = i.product_id and p.tracked and s.opened_at >= p.tracked_since
       group by i.product_id

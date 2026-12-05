@@ -4,6 +4,7 @@ import { useCallback, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ActionDialog } from "@/components/action-dialog";
 import { BillDetailsSection } from "@/components/bill-details";
+import { CombinedIntoSection, CombinedPanel } from "@/components/combine-panel";
 import { AdjustmentRows } from "@/components/bill-rows";
 import { DiscountPanel } from "@/components/discount-panel";
 import { EditTimesDialog } from "@/components/edit-times-dialog";
@@ -27,6 +28,7 @@ import {
   reopenBlurb,
 } from "@/lib/client/refund-view";
 import { checkoutLabel, estimate } from "@/lib/client/session-view";
+import { VOID_BLOCKED_NOTE, voidNeedsTakeOff } from "@/lib/client/combine-view";
 import { can, STATUS_LABEL } from "@/lib/domain/machine";
 import type { SessionDetailDTO } from "@/lib/domain/types";
 import { formatDateTime, formatTime } from "@/lib/format";
@@ -37,6 +39,7 @@ const STATUS_TONE: Record<string, Tone> = {
   running: "running",
   paused: "paused",
   awaiting_payment: "awaiting",
+  combined: "neutral",
   paid: "paid",
   void: "void",
 };
@@ -46,11 +49,16 @@ interface Props {
   onClose: () => void;
   /** Open the charge sheet (awaiting sessions). */
   onCharge?: () => void;
+  /**
+   * Show another bill in this sheet instead: one that was put on this bill, or the bill this one
+   * is on. Left out where the screen can't swap the bill it is showing.
+   */
+  onOpen?: (sessionId: string) => void;
 }
 
 type Dialog = "edit" | "void" | "reverse" | null;
 
-export function SessionDetailSheet({ sessionId, onClose, onCharge }: Props) {
+export function SessionDetailSheet({ sessionId, onClose, onCharge, onOpen }: Props) {
   const router = useRouter();
   const toast = useToast();
   const { floor, refetch, version } = useFloor();
@@ -128,6 +136,8 @@ export function SessionDetailSheet({ sessionId, onClose, onCharge }: Props) {
             {s.status === "awaiting_payment" ? <span className="font-semibold text-warn">{checkoutLabel(s).label}</span> : null}
           </div>
 
+          <CombinedIntoSection session={s} onOpen={onOpen} onChanged={changed} disabled={error !== null} />
+
           <BillDetailsSection session={s} onSaved={load} />
 
           <dl className="grid grid-cols-1 gap-x-6 gap-y-2 text-base sm:grid-cols-2">
@@ -179,6 +189,8 @@ export function SessionDetailSheet({ sessionId, onClose, onCharge }: Props) {
           <DiscountPanel session={s} baseCents={billNow ? discountBase(billNow) : null} reload={load} />
 
           <PartsPanel session={s} />
+
+          <CombinedPanel session={s} disabled={error !== null} onOpen={onOpen} onChanged={changed} />
 
           <Breakdown detail={detail} nowMs={nowMs} />
 
@@ -256,11 +268,18 @@ export function SessionDetailSheet({ sessionId, onClose, onCharge }: Props) {
               </Button>
             ) : null}
             {can(s.status, "void") ? (
-              <Button variant="danger" size="lg" onClick={() => setDialog("void")}>
-                Void (manager)
-              </Button>
+              voidNeedsTakeOff(s) ? (
+                <p className="text-sm text-muted">{VOID_BLOCKED_NOTE}</p>
+              ) : (
+                <Button variant="danger" size="lg" onClick={() => setDialog("void")}>
+                  Void (manager)
+                </Button>
+              )
             ) : null}
-            {can(s.status, "reverse_paid") ? (
+            {can(s.status, "reverse_paid") && s.combinedInto ? (
+              <p className="text-sm text-muted">Reverse the payment on the bill this was paid on.</p>
+            ) : null}
+            {can(s.status, "reverse_paid") && !s.combinedInto ? (
               s.refundedCents > 0 ? (
                 <p className="text-sm text-muted">{HAS_REFUNDS_NOTE}</p>
               ) : (
@@ -382,7 +401,7 @@ function Breakdown({ detail, nowMs }: { detail: SessionDetailDTO; nowMs: number 
   const hasItems = s.items.length > 0;
   // Table time, items, then what comes off (discount, the part paid separately), then the total.
   const isTable = s.kind === "table";
-  const adjusted = !!bill && (!!bill.discount || bill.splitOffCents > 0);
+  const adjusted = !!bill && (!!bill.discount || bill.splitOffCents > 0 || s.combined.length > 0);
   return (
     <Section title={isEstimate ? "Price (estimate)" : "Price"}>
       {!bill ? (
@@ -418,7 +437,7 @@ function Breakdown({ detail, nowMs }: { detail: SessionDetailDTO; nowMs: number 
                       <span className="tabular-nums">{formatCents(bill.itemsCents)}</span>
                     </li>
                   ) : null}
-              <AdjustmentRows bill={bill} rowClass="flex justify-between gap-3 px-4 py-3" />
+              <AdjustmentRows bill={bill} combined={s.combined} rowClass="flex justify-between gap-3 px-4 py-3" />
             </ul>
           ) : null}
           <div className="flex justify-between gap-3 border-t border-line bg-bg px-4 py-3 text-lg font-semibold first:border-t-0">

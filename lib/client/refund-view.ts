@@ -163,9 +163,12 @@ export const HAS_REFUNDS_NOTE = "This bill has refunds, so it can't be reopened.
  * Null when there is nothing to add (it can be refunded, or refunds already tell the story).
  */
 export function noRefundNote(
-  s: Pick<SessionDTO, "status" | "refundable" | "refundedCents" | "settledMethod" | "settledVia" | "squareCash">,
+  s: Pick<SessionDTO, "status" | "refundable" | "refundedCents" | "settledMethod" | "settledVia" | "squareCash"> &
+    Partial<Pick<SessionDTO, "combinedInto">>,
 ): string | null {
   if (s.status !== "paid" || s.refundable || s.refundedCents > 0) return null;
+  // The money was taken on the other bill, so that is where it goes back from.
+  if (s.combinedInto) return "Paid on another bill. Refund it there.";
   if (s.settledMethod === "card") {
     return s.settledVia === "staff"
       ? "Taken on another reader. Refund it in Square."

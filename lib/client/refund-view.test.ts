@@ -231,6 +231,10 @@ describe("noRefundNote", () => {
     expect(noRefundNote({ ...cash, squareCash: { state: "failed", amountCents: 500, error: "x" } })).toBe(note);
     expect(noRefundNote({ ...cash, squareCash: { state: "recorded", amountCents: 500, error: null } })).toBeNull();
   });
+  it("a bill paid on another bill sends staff there", () => {
+    const into = { id: "b", label: "Table 3", customerName: null };
+    expect(noRefundNote({ ...base, combinedInto: into })).toBe("Paid on another bill. Refund it there.");
+  });
   it("says nothing when it can be refunded, was refunded, or isn't paid", () => {
     expect(noRefundNote({ ...base, refundable: { method: "card", maxCents: 100 } })).toBeNull();
     expect(noRefundNote({ ...base, refundedCents: 100 })).toBeNull();

@@ -1,12 +1,39 @@
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+// The phone id lives in a cookie; give the routes a jar to read and set (as loyalty-routes.test.ts).
+const mocks = vi.hoisted(() => {
+  const store = new Map<string, string>();
+  const hdrs = new Map<string, string>();
+  return {
+    store,
+    hdrs,
+    jar: {
+      get: (name: string) => (store.has(name) ? { name, value: store.get(name) as string } : undefined),
+      has: (name: string) => store.has(name),
+      set: (name: string, value: string) => void store.set(name, value),
+      delete: (name: string) => void store.delete(name),
+    },
+    headerBag: { get: (name: string) => hdrs.get(name.toLowerCase()) ?? null },
+  };
+});
+vi.mock("next/server", async (original) => ({
+  ...(await original<typeof import("next/server")>()),
+  connection: async () => undefined,
+  after: () => undefined,
+}));
+vi.mock("next/headers", () => ({
+  cookies: async () => mocks.jar,
+  headers: async () => mocks.headerBag,
+}));
+
 import { bootHarness, type Harness } from "./helpers/harness";
 import { audits } from "./helpers/util";
 import { AppError } from "@/lib/server/errors";
 import { newTableQr } from "@/lib/server/admin";
 import { addCustomItem, pauseSession, startSession, stopSession } from "@/lib/server/sessions";
-import { createSongRequest, customerSource, songsForPhone } from "@/lib/server/song-requests";
+import { createSongRequest, customerPhone, customerSource, songsForPhone } from "@/lib/server/song-requests";
 import { publicTable } from "@/lib/server/table-page";
-import { clearTvSearchCacheForTests, getTv, playerCommand, searchTv, tvCommand, type PlayerDevice } from "@/lib/server/tv";
+import { getTv, playerCommand, searchTv, tvCommand, type PlayerDevice } from "@/lib/server/tv";
 import { setYoutubeGatewayForTests, type OembedInfo, type YoutubeGateway } from "@/lib/youtube/client";
 import type { TvTrackDTO } from "@/lib/domain/types";
 
@@ -21,8 +48,11 @@ class FakeYoutube implements YoutubeGateway {
   async playlist() {
     return null;
   }
+  /** Searches YouTube finds nothing for. */
+  nothingFor = new Set<string>();
   async search(q: string): Promise<TvTrackDTO[]> {
     this.searches.push(q);
+    if (this.nothingFor.has(q)) return [];
     return [{ videoId: A, title: "Track A", channel: "Chan A", durationS: 200 }];
   }
 }
@@ -33,6 +63,10 @@ const C = "ccccccccccc";
 const D = "ddddddddddd";
 const PHONE = "203.0.113.7";
 const OTHER_PHONE = "198.51.100.9";
+/** The phone ids a request is sent from, apart from the address. */
+const ME = "11111111-1111-4111-8111-111111111111";
+const YOU = "22222222-2222-4222-8222-222222222222";
+const phoneN = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, "0")}`;
 const player: PlayerDevice = { id: "00000000-0000-4000-8000-0000000000aa", label: "Counter" };
 
 let h: Harness;
@@ -58,14 +92,17 @@ beforeEach(async () => {
     yt.videos.set(id, { title, channel: "Chan" });
   }
   setYoutubeGatewayForTests(yt);
-  clearTvSearchCacheForTests();
+  mocks.store.clear();
+  mocks.hdrs.clear();
   delete process.env.YOUTUBE_API_KEY;
 });
 
 const token = async (table: string) =>
   (await h.raw<{ public_token: string }>(null, `select public_token from public.tables where name = '${table}'`))[0].public_token;
-const request = (link: string, opts: { table?: string; ip?: string } = {}) =>
-  createSongRequest({ link, table: opts.table }, opts.ip ?? PHONE);
+const request = (link: string, opts: { table?: string; ip?: string; phone?: string } = {}) =>
+  createSongRequest({ link, table: opts.table }, { phone: opts.phone ?? ME, ip: opts.ip ?? PHONE });
+/** A customer's search as the route makes it. */
+const customer = (phone = ME, ip = PHONE) => ({ phone: customerPhone(phone), source: customerSource(ip) });
 const staff = () => h.staff.actor;
 const onPlayer = () => ({ ...h.staff.actor, deviceId: player.id, deviceLabel: player.label });
 
@@ -133,7 +170,7 @@ describe("a table's page shows the time and the amount, nothing else", () => {
 describe("sending a request", () => {
   it("from a table or from the general code; staff see where it came from", async () => {
     const r1 = await request(`https://youtu.be/${A}`, { table: await token("Table 3") });
-    const r2 = await request(B, { ip: OTHER_PHONE });
+    const r2 = await request(B, { ip: OTHER_PHONE, phone: YOU });
     expect(r1).toMatchObject({ videoId: A, title: "Track A", status: "waiting", ahead: null });
     expect(r2.status).toBe("waiting");
     const s = await getTv();
@@ -149,12 +186,12 @@ describe("sending a request", () => {
     await expect(request("https://www.youtube.com/playlist?list=PLabcdefghijklmnop")).rejects.toMatchObject({ status: 400, message: /single video/ });
     await expect(request("zzzzzzzzzzz")).rejects.toMatchObject({ status: 400, message: /Couldn't find/ });
     await expect(request(A, { table: "nothinghere12" })).rejects.toMatchObject({ status: 404 });
-    await expect(createSongRequest({ link: 42 }, PHONE)).rejects.toMatchObject({ status: 400 });
+    await expect(createSongRequest({ link: 42 }, { phone: ME, ip: PHONE })).rejects.toMatchObject({ status: 400 });
 
     await request(A);
-    await expect(request(A, { ip: OTHER_PHONE })).rejects.toMatchObject({ status: 409, message: /already been requested/ });
+    await expect(request(A, { ip: OTHER_PHONE, phone: YOU })).rejects.toMatchObject({ status: 409, message: /already been requested/ });
     await tvCommand(staff(), { op: "add", link: C });
-    await expect(request(C, { ip: OTHER_PHONE })).rejects.toMatchObject({ status: 409 });
+    await expect(request(C, { ip: OTHER_PHONE, phone: YOU })).rejects.toMatchObject({ status: 409 });
   });
 
   it("each phone gets three waiting at a time", async () => {
@@ -163,7 +200,77 @@ describe("sending a request", () => {
     await request(C);
     await expect(request(D)).rejects.toMatchObject({ status: 429, message: /3 requests waiting/ });
     // Another phone is unaffected.
-    await expect(request(D, { ip: OTHER_PHONE })).resolves.toMatchObject({ status: "waiting" });
+    await expect(request(D, { ip: OTHER_PHONE, phone: YOU })).resolves.toMatchObject({ status: "waiting" });
+  });
+
+  it("two phones on one address each get their own three waiting", async () => {
+    for (const id of [A, B, C]) await request(id);
+    await expect(request(D)).rejects.toMatchObject({ status: 429, message: /3 requests waiting/ });
+    for (const id of ["eeeeeeeeeee", "fffffffffff", "ggggggggggg"]) {
+      yt.videos.set(id, { title: id, channel: "Chan" });
+      await expect(request(id, { phone: YOU })).resolves.toMatchObject({ status: "waiting" });
+    }
+    await expect(request(D, { phone: YOU })).rejects.toMatchObject({ status: 429, message: /3 requests waiting/ });
+  });
+
+  it("each phone gets eight an hour, and the hour moves on", async () => {
+    const ids = Array.from({ length: 10 }, (_, i) => `v${String(i).padStart(10, "0")}`);
+    for (const id of ids) yt.videos.set(id, { title: id, channel: "Chan" });
+    for (const id of ids.slice(0, 8)) {
+      const r = await request(id);
+      await tvCommand(staff(), { op: "decline-request", requestId: r.id });
+    }
+    await expect(request(ids[8])).rejects.toMatchObject({ status: 429, message: /sent a lot/ });
+    // Another phone behind the same address still can.
+    await expect(request(ids[8], { phone: YOU })).resolves.toMatchObject({ status: "waiting" });
+    await h.raw(null, `update public.song_requests set created_at = now() - interval '2 hours' where phone_hash = '${customerPhone(ME)}'`);
+    await expect(request(ids[9])).resolves.toMatchObject({ status: "waiting" });
+  });
+
+  it("one address has 24 waiting at most, however many phones are behind it, and another address is unaffected", async () => {
+    const ids = Array.from({ length: 25 }, (_, i) => `w${String(i).padStart(10, "0")}`);
+    for (const id of ids) yt.videos.set(id, { title: id, channel: "Chan" });
+    // Eight phones, three each.
+    for (let i = 0; i < 24; i++) await request(ids[i], { phone: phoneN(Math.floor(i / 3) + 1) });
+    await expect(request(ids[24], { phone: phoneN(99) })).rejects.toMatchObject({
+      status: 429,
+      message: "Too many requests are waiting. Try again soon.",
+    });
+    await expect(request(ids[24], { phone: phoneN(99), ip: OTHER_PHONE })).resolves.toMatchObject({ status: "waiting" });
+  });
+
+  it("one address has 60 an hour at most, and rows from before phone ids count towards it", async () => {
+    const source = customerSource(PHONE);
+    await h.raw(
+      null,
+      `insert into public.song_requests (video_id, title, status, source_hash, created_at, decided_at)
+       select 'old' || lpad(g::text, 8, '0'), 'Old', 'declined', '${source}', now() - interval '10 minutes', now() - interval '5 minutes'
+       from generate_series(1, 60) g`,
+    );
+    await expect(request(A, { phone: phoneN(1) })).rejects.toMatchObject({
+      status: 429,
+      message: "Too many requests from here right now. Try again later.",
+    });
+    await expect(request(A, { phone: phoneN(1), ip: OTHER_PHONE })).resolves.toMatchObject({ status: "waiting" });
+  });
+
+  it("old pending rows with no phone id count towards the address's waiting", async () => {
+    const source = customerSource(PHONE);
+    await h.raw(
+      null,
+      `insert into public.song_requests (video_id, title, status, source_hash)
+       select 'pen' || lpad(g::text, 8, '0'), 'Old', 'pending', '${source}' from generate_series(1, 24) g`,
+    );
+    await expect(request(A, { phone: phoneN(1) })).rejects.toMatchObject({ status: 429, message: /Too many requests are waiting/ });
+  });
+
+  it("stores only hashes", async () => {
+    await request(A);
+    const [row] = await h.raw<{ source_hash: string; phone_hash: string }>(null, `select source_hash, phone_hash from public.song_requests`);
+    expect(row.phone_hash).toBe(customerPhone(ME));
+    expect(row.phone_hash).toMatch(/^[0-9a-f]{64}$/);
+    expect(row.source_hash).toBe(customerSource(PHONE));
+    expect(row.phone_hash).not.toBe(row.source_hash);
   });
 
   it("stops when staff switch requests off", async () => {
@@ -235,23 +342,40 @@ describe("staff deciding", () => {
 });
 
 describe("customers' search", () => {
+  const cacheRows = () => h.raw<{ key: string; results: unknown; age: number }>(null, `select key, results, extract(epoch from now() - fetched_at)::int as age from public.youtube_search_cache`);
+  const spent = async () => (await h.raw<{ n: number }>(null, `select count(*)::int as n from public.public_searches`))[0].n;
+
   it("is off without a key, and the music says so", async () => {
-    await expect(searchTv("back in black", { source: customerSource(PHONE) })).rejects.toMatchObject({
+    await expect(searchTv("back in black", customer())).rejects.toMatchObject({
       status: 503,
       code: "search_unavailable",
     });
     expect((await songsForPhone([])).music.searchEnabled).toBe(false);
   });
 
-  it("each phone gets a handful; repeats come from memory and cost nothing", async () => {
+  it("each phone gets a handful; repeats come from the database and cost nothing", async () => {
     process.env.YOUTUBE_API_KEY = "test-key";
-    const me = { source: customerSource(PHONE) };
-    for (let i = 0; i < 8; i++) await searchTv(`song ${i}`, me);
-    await searchTv("song 3", me); // from memory
-    await expect(searchTv("song 9", me)).rejects.toMatchObject({ status: 429 });
-    await expect(searchTv("song 9", { source: customerSource(OTHER_PHONE) })).resolves.toHaveLength(1);
+    for (let i = 0; i < 8; i++) await searchTv(`song ${i}`, customer());
+    await searchTv("song 3", customer()); // already kept
+    await expect(searchTv("song 9", customer())).rejects.toMatchObject({ status: 429 });
+    // Another phone on the same address has its own handful.
+    await expect(searchTv("song 9", customer(YOU))).resolves.toHaveLength(1);
     expect(yt.searches).toHaveLength(9);
+    expect(await spent()).toBe(9);
     expect((await songsForPhone([])).music.searchEnabled).toBe(true);
+  });
+
+  it("an address has 24 every ten minutes, across phones; another address is unaffected", async () => {
+    process.env.YOUTUBE_API_KEY = "test-key";
+    for (let i = 0; i < 24; i++) await searchTv(`song ${i}`, customer(phoneN(Math.floor(i / 8) + 1)));
+    await expect(searchTv("song 24", customer(phoneN(50)))).rejects.toMatchObject({
+      status: 429,
+      message: "Too many searches. Try again in a few minutes.",
+    });
+    await expect(searchTv("song 24", customer(phoneN(50), OTHER_PHONE))).resolves.toHaveLength(1);
+    // Later, the same address can search again.
+    await h.raw(null, `update public.public_searches set at = now() - interval '11 minutes'`);
+    await expect(searchTv("song 25", customer(phoneN(50)))).resolves.toHaveLength(1);
   });
 
   it("customers share 50 a day, and staff searches don't count against it", async () => {
@@ -260,9 +384,124 @@ describe("customers' search", () => {
       null,
       `insert into public.public_searches (source_hash) select md5(g::text) || md5(g::text) from generate_series(1, 50) g`,
     );
-    await expect(searchTv("thunderstruck", { source: customerSource(PHONE) })).rejects.toMatchObject({ code: "search_unavailable" });
+    await expect(searchTv("thunderstruck", customer())).rejects.toMatchObject({ code: "search_unavailable" });
     expect((await songsForPhone([])).music.searchEnabled).toBe(false);
     await expect(searchTv("thunderstruck")).resolves.toHaveLength(1);
+  });
+
+  it("a repeat costs neither YouTube nor a customer search, and the answer is in the table", async () => {
+    process.env.YOUTUBE_API_KEY = "test-key";
+    await searchTv("Back in Black", customer());
+    // Nothing is held in memory: the answer comes from the row, whoever asks.
+    const rows = await cacheRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].results).toEqual([{ videoId: A, title: "Track A", channel: "Chan A", durationS: 200 }]);
+    expect(await searchTv("  back  IN black ", customer(YOU, OTHER_PHONE))).toEqual(rows[0].results);
+    expect(await searchTv("back in black")).toEqual(rows[0].results);
+    expect(yt.searches).toHaveLength(1);
+    expect(await spent()).toBe(1);
+  });
+
+  it("keeps a hash of the words, not the words", async () => {
+    process.env.YOUTUBE_API_KEY = "test-key";
+    await searchTv("Thunderstruck", customer());
+    const [row] = await cacheRows();
+    expect(row.key).toMatch(/^[0-9a-f]{64}$/);
+    const [all] = await h.raw<{ t: string }>(null, `select t::text as t from public.youtube_search_cache t`);
+    expect(all.t.toLowerCase()).not.toContain("thunderstruck");
+  });
+
+  it("a row older than seven days is searched again and refreshed", async () => {
+    process.env.YOUTUBE_API_KEY = "test-key";
+    await searchTv("Back in Black");
+    await h.raw(null, `update public.youtube_search_cache set fetched_at = now() - interval '8 days'`);
+    await searchTv("back in black");
+    expect(yt.searches).toHaveLength(2);
+    const rows = await cacheRows();
+    expect(rows).toHaveLength(1);
+    expect(rows[0].age).toBeLessThan(60);
+    expect(rows[0].results).toHaveLength(1);
+  });
+
+  it("expired rows are emptied when another search is kept", async () => {
+    process.env.YOUTUBE_API_KEY = "test-key";
+    await searchTv("old song");
+    await h.raw(null, `update public.youtube_search_cache set fetched_at = now() - interval '8 days'`);
+    await searchTv("new song");
+    const rows = await h.raw<{ results: unknown[]; fresh: boolean }>(
+      null,
+      `select results, fetched_at > now() - interval '7 days' as fresh from public.youtube_search_cache order by fresh`,
+    );
+    expect(rows.map((r) => [r.fresh, r.results.length])).toEqual([
+      [false, 0],
+      [true, 1],
+    ]);
+  });
+
+  it("an answer with nothing in it isn't kept: the same search asks YouTube again", async () => {
+    process.env.YOUTUBE_API_KEY = "test-key";
+    yt.nothingFor.add("no such song");
+    await expect(searchTv("no such song")).resolves.toEqual([]);
+    expect(await h.raw(null, `select key from public.youtube_search_cache`)).toHaveLength(0);
+    // YouTube finds it the next day: nothing stale stands in the way.
+    yt.nothingFor.clear();
+    await expect(searchTv("no such song")).resolves.toHaveLength(1);
+    expect(yt.searches).toEqual(["no such song", "no such song"]);
+    // And a row that somehow holds nothing usable is treated as no row.
+    await h.raw(null, `update public.youtube_search_cache set results = '[{"junk": true}]'::jsonb`);
+    await expect(searchTv("no such song")).resolves.toHaveLength(1);
+    expect(yt.searches).toHaveLength(3);
+  });
+
+  it("a search YouTube answered still succeeds if keeping it fails", async () => {
+    process.env.YOUTUBE_API_KEY = "test-key";
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    // The app's role can read the table but not write it.
+    await h.raw(null, `revoke insert on public.youtube_search_cache from timer_app`);
+    try {
+      await expect(searchTv("broken store")).resolves.toHaveLength(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining("[youtube]"), expect.anything());
+    } finally {
+      await h.raw(null, `grant insert on public.youtube_search_cache to timer_app`);
+      warn.mockRestore();
+    }
+  });
+});
+
+describe("a phone's id", () => {
+  const forget = () => mocks.store.delete("8bl_phone");
+
+  it("is given on the first call, kept after, replaced when forged, and counted by the route", async () => {
+    const { phoneId } = await import("@/lib/server/phone");
+    const first = await phoneId();
+    expect(first).toMatch(/^[0-9a-f-]{36}$/);
+    const cookie = mocks.store.get("8bl_phone");
+    expect(cookie).toBeTruthy();
+    expect(await phoneId()).toBe(first);
+    expect(mocks.store.get("8bl_phone")).toBe(cookie);
+
+    mocks.store.set("8bl_phone", "garbage");
+    const second = await phoneId();
+    expect(second).not.toBe(first);
+    expect(mocks.store.get("8bl_phone")).not.toBe("garbage");
+
+    // A token with a made-up id and the wrong key.
+    const forged = `${cookie?.split(".")[0]}.${Buffer.from(JSON.stringify({ sub: ME })).toString("base64url")}.AAAA`;
+    mocks.store.set("8bl_phone", forged);
+    expect(await phoneId()).not.toBe(ME);
+    forget();
+  });
+
+  it("the routes count a phone by its cookie", async () => {
+    process.env.YOUTUBE_API_KEY = "test-key";
+    mocks.hdrs.set("x-forwarded-for", PHONE);
+    const { POST } = await import("@/app/api/public/songs/route");
+    const send = (link: string) =>
+      POST(new Request("https://example.test/api/public/songs", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ link }) }));
+    for (const id of [A, B, C]) expect((await send(id)).status).toBe(200);
+    expect((await send(D)).status).toBe(429);
+    forget(); // a different phone on the same address
+    expect((await send(D)).status).toBe(200);
   });
 });
 

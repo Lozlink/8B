@@ -42,9 +42,11 @@ export function errorResponse(e: unknown): NextResponse<ApiErrorBody> {
     return NextResponse.json({ error: { code: `pricing_${e.code.toLowerCase()}`, message: e.message, detail: e.detail } }, { status: 409 });
   }
   const code = pgCode(e);
-  if (code === PG.LOCK_NOT_AVAILABLE) {
+  if (code === PG.LOCK_NOT_AVAILABLE || code === PG.DEADLOCK) {
     // A lock wait ran out (see lockSession: every bill action caps its lock waits). The bill's own
-    // lock is reported by lockSession; this is any other row the same transaction waited on.
+    // lock is reported by lockSession; this is any other row the same transaction waited on. Or
+    // two requests each held a row the other wanted and Postgres stopped this one: nothing was
+    // changed, and trying again works.
     return NextResponse.json(
       { error: { code: "busy", message: "Someone else is changing this right now. Give it a few seconds and try again." } },
       { status: 409 },

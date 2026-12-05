@@ -1,7 +1,7 @@
 import "server-only";
 import { assertCan, isCheckoutLive, isCheckoutStatus, type CheckoutStatus } from "@/lib/domain/machine";
 import { billTotals, cashDueCents, discountCentsFor } from "@/lib/domain/bill";
-import type { MarkPaidOutcome, SettledMethod } from "@/lib/domain/types";
+import type { MarkPaidOutcome, SettledMethod, SettledVia } from "@/lib/domain/types";
 import { formatDuration, makeSnapshot, price, type PriceResult, type PricingInterval } from "@/lib/pricing";
 import { formatTime } from "@/lib/format";
 import * as orders from "@/lib/square/orders";
@@ -19,6 +19,7 @@ import { badRequest, conflict, forbidden, notFound, AppError } from "./errors";
 import {
   auditView,
   cashHandoffInProgress,
+  COMBINED_MESSAGE,
   COUNTER_LABEL,
   DISCARD_REASON,
   MERGED_REASON,
@@ -72,10 +73,18 @@ const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const by = (a: Pick<Actor, "staffId" | "deviceLabel">) => ({ actorStaffId: a.staffId, deviceLabel: a.deviceLabel });
 
-export async function mustLock(tx: Tx, id: string): Promise<SessionRow> {
+/**
+ * Locks a bill for the rest of the transaction; 404 if there is no such bill.
+ *
+ * A bill that has been put on another one ("combined") is refused here, in the one place every
+ * bill action comes through, whatever was asked of it. Only the paths that put it there, take it
+ * back off, or need to say something more exact pass `combined: true`.
+ */
+export async function mustLock(tx: Tx, id: string, opts: { combined?: boolean } = {}): Promise<SessionRow> {
   if (!UUID_RE.test(id)) throw notFound("Session not found.");
   const s = await lockSession(tx, id);
   if (!s) throw notFound("Session not found.");
+  if (s.status === "combined" && !opts.combined) throw conflict(COMBINED_MESSAGE);
   return s;
 }
 
@@ -157,7 +166,7 @@ function requireTimer(s: SessionRow, what: string): void {
 const PART_FIXED_MESSAGE = "A share of a split bill can't be changed. Merge it back into the bill it came from and change that.";
 const BELOW_SPLIT_MESSAGE = "That would leave less on this bill than has been split off it. Merge the parts back first.";
 
-type BillTerms = Pick<SessionRow, "items_cents" | "discount_kind" | "discount_value" | "split_off_cents">;
+type BillTerms = Pick<SessionRow, "items_cents" | "discount_kind" | "discount_value" | "split_off_cents" | "combined_cents">;
 
 export interface BillAmounts {
   /** Table time. 0 for a counter sale or a part. */
@@ -165,33 +174,39 @@ export interface BillAmounts {
   itemsCents: number;
   discountCents: number;
   splitOffCents: number;
-  /** tableCents + itemsCents − discountCents − splitOffCents. Never below 0. */
+  /** What the bills put on this one brought with them. */
+  combinedCents: number;
+  /** tableCents + itemsCents − discountCents − splitOffCents + combinedCents. Never below 0. */
   totalCents: number;
 }
 
 /**
  * THE bill identity. Nothing else in the app works out a total:
  *
- *     total = table time + items − discount − split off
+ *     total = table time + items − discount − split off + combined
  *
  * The discount is recomputed here from its kind and value every time, so a percentage follows the
- * bill as items or table time change. Refuses (409) anything that would take the total below zero,
- * which can only happen when money has been split off onto parts.
+ * bill as items or table time change. It is worked out on the bill's own table time and items
+ * only: a bill put on this one arrives already worked out (with its own discount, if it has one)
+ * and is added as it is. Refuses (409) anything that would take the total below zero, which can
+ * only happen when money has been split off onto parts.
  */
 export function billAmounts(s: BillTerms, tableCents: number): BillAmounts {
   const baseCents = tableCents + s.items_cents;
   const discountCents = s.discount_kind && s.discount_value ? discountCentsFor(baseCents, s.discount_kind, s.discount_value) : 0;
-  if (baseCents - discountCents - s.split_off_cents < 0) throw conflict(BELOW_SPLIT_MESSAGE);
+  if (baseCents - discountCents + s.combined_cents - s.split_off_cents < 0) throw conflict(BELOW_SPLIT_MESSAGE);
   // Same function the screens use, so the server and the iPads can't disagree on the arithmetic.
   const t = billTotals(tableCents, [{ unitCents: s.items_cents, quantity: 1, taxed: true }], {
     discountCents,
     splitOffCents: s.split_off_cents,
+    combinedCents: s.combined_cents,
   });
   return {
     tableCents,
     itemsCents: t.itemsCents,
     discountCents: t.discountCents,
     splitOffCents: t.splitOffCents,
+    combinedCents: t.combinedCents,
     totalCents: t.totalCents,
   };
 }
@@ -223,11 +238,11 @@ async function priceBill(tx: Tx, s: SessionRow): Promise<PricedBill> {
  * lock.
  *
  * `changed: true` is for a caller that has just changed something on the bill (an item, the
- * discount, the times, a split). Pass the row with the new `items_cents` / `split_off_cents` on
- * it: they are stored here, in the same statement as the total they produce, so the row can never
- * be seen with one and not the other. It also skips an attempt number, so the new amount can never
- * go to Square under an idempotency key Square has already seen with the old one, and it leaves
- * the audit row to the caller.
+ * discount, the times, a split, a bill put on it or taken off). Pass the row with the new
+ * `items_cents` / `split_off_cents` / `combined_cents` on it: they are stored here, in the same
+ * statement as the total they produce, so the row can never be seen with one and not the other.
+ * It also skips an attempt number, so the new amount can never go to Square under an idempotency
+ * key Square has already seen with the old one, and it leaves the audit row to the caller.
  *
  * Without it this is the check made just before money is asked for (card charge, Square POS
  * handoff): normally nothing has moved and nothing is written; if something has, the correction
@@ -246,7 +261,7 @@ export async function repriceBill(
   if (moved || opts.changed) {
     await tx`
       update public.sessions set
-        items_cents = ${bill.itemsCents}, split_off_cents = ${bill.splitOffCents},
+        items_cents = ${bill.itemsCents}, split_off_cents = ${bill.splitOffCents}, combined_cents = ${bill.combinedCents},
         total_cents = ${bill.totalCents}, billed_minutes = ${bill.billedMinutes}, discount_cents = ${bill.discountCents},
         checkout_attempt = checkout_attempt + ${opts.changed ? 1 : 0}
       where id = ${s.id}`;
@@ -264,6 +279,7 @@ export async function repriceBill(
         billed_minutes: bill.billedMinutes,
         discount_cents: bill.discountCents || undefined,
         split_off_cents: bill.splitOffCents || undefined,
+        combined_cents: bill.combinedCents || undefined,
       },
     });
   }
@@ -548,6 +564,8 @@ export async function continueSession(actor: Actor, id: string, opts: { countGap
     }
     const [part] = await tx<{ id: string }[]>`select id from public.sessions where split_of = ${id} and not merged limit 1`;
     if (part || s.split_off_cents !== 0) throw conflict("This bill has been split, so it can't go back to running.");
+    // The bills on it were added to a total that is about to be thrown away.
+    if (s.combined_cents !== 0) throw conflict("This bill has other bills on it, so it can't go back to running. Take them off first.");
     if ((await getCheckouts(tx, id)).some((c) => isCheckoutLive(c.status))) {
       throw conflict("Cancel the card request on the Terminal first.");
     }
@@ -706,6 +724,12 @@ async function applyCheckoutState(
     });
     // The member's visit, or the reward on the bill. Never stops the payment (see loyalty.ts).
     await loyaltyOnPaid(tx, s, now);
+    await settleCombined(
+      tx,
+      s,
+      { method: "card", via: source, by: null, at: now },
+      { actorStaffId: base.actorStaffId, deviceLabel: base.deviceLabel },
+    );
     if (row.amount_cents !== s.total_cents) {
       // The money was taken, so the bill is settled — but for a different amount. This is an older
       // card request (one the app never recorded, or one that completed after being cancelled)
@@ -739,8 +763,10 @@ async function applyCheckoutState(
     // arriving afterwards may be a second payment — always flag it for a human to check.
     // Cash taken through Square POS is also settled "by Square", but a card completing after it is
     // a second payment, never a confirmation.
+    // A bill that was paid on another bill carries that bill's method and "via", but no card
+    // request of its own ever settled it: one of its own completing is a second payment too.
     const settledBySquare =
-      s.settled_method === "card" && (s.settled_via === "square_webhook" || s.settled_via === "square_api");
+      !s.combined_into && s.settled_method === "card" && (s.settled_via === "square_webhook" || s.settled_via === "square_api");
     if (settledBySquare && completedCount <= 1) {
       await audit(tx, { ...base, action: "payment.confirmed_by_square", after: { ...checkoutInfo, settled_via: s.settled_via } });
     } else {
@@ -753,8 +779,9 @@ async function applyCheckoutState(
           settled_via: s.settled_via,
           completed_checkouts: completedCount,
         },
-        reason:
-          s.settled_method === "cash"
+        reason: s.combined_into
+          ? "A card payment completed on the Terminal for this bill, but it was already paid on the bill it had been put on. The customer has paid for it twice: refund this payment in Square."
+          : s.settled_method === "cash"
             ? "A card payment completed on the Terminal after this session was paid in cash. Check for a double payment and refund one in Square."
             : s.settled_via === "staff"
               ? "Square reported a card payment completing on the Terminal after staff marked this bill paid by card. If the card was taken on the Terminal it's the same payment and nothing needs doing; if it was taken another way (e.g. the Stand reader), the customer paid twice — refund one in Square."
@@ -858,17 +885,22 @@ export function buildNote(tables: string[], billedMinutes: number, openedAt: Dat
 export async function sessionNote(tx: Tx, s: SessionRow, intervals: IntervalRow[], billedMinutes: number): Promise<string> {
   // The customer's name leads, so the sale can be found by it in Square as well.
   const named = (rest: string) => (s.customer_name ? `${s.customer_name} · ${rest}` : rest);
+  // The bills put on this one, so a sale for more than the table's own time explains itself.
+  const others = s.combined_cents > 0 ? (await combinedOn(tx, s.id)).map((c) => c.label) : [];
+  const withOthers = (rest: string) => (others.length > 0 ? `${rest} · with ${others.join(", ")}` : rest);
   if (s.kind !== "table") {
     const { timezone } = await getSettings(tx);
-    return named([await billLabel(tx, s), formatTime(s.opened_at, timezone)].join(" · "));
+    return named(withOthers([await billLabel(tx, s), formatTime(s.opened_at, timezone)].join(" · ")));
   }
   return named(
-    buildNote(
-      await tablesUsed(tx, intervals),
-      billedMinutes,
-      s.opened_at,
-      s.closed_at,
-      s.rate_snapshot?.settings.timezone ?? "Australia/Sydney",
+    withOthers(
+      buildNote(
+        await tablesUsed(tx, intervals),
+        billedMinutes,
+        s.opened_at,
+        s.closed_at,
+        s.rate_snapshot?.settings.timezone ?? "Australia/Sydney",
+      ),
     ),
   );
 }
@@ -925,6 +957,11 @@ const SPLIT_LINE_SUFFIX = "part of a split bill";
  *     it, and no discount line. Deliberate: scaling the lines down, or inventing a "paid
  *     separately" discount, would put figures in the owner's Square reports that never happened.
  *     The app keeps the itemised truth.
+ *   - A bill with others put on it: its own lines and discount as usual, then ONE ad hoc line for
+ *     each of those bills at what it brought ("Table 5 · 1 h 20 min"). Their items are not
+ *     repeated here as catalogue lines: each of those bills is paid with this one and has its own
+ *     stock taken off by the app (stock.ts), so Square must not take it a second time through
+ *     this order, and a discount of theirs is already inside the amount.
  */
 export async function squareOrderBody(
   tx: Tx,
@@ -943,8 +980,23 @@ export async function squareOrderBody(
       discount: null,
     };
   }
+  const lines = orderLines(bill.tableCents, tableHireVariationId, note, await getLiveItems(tx, s.id));
+  if (bill.combinedCents > 0) {
+    for (const c of await combinedOn(tx, s.id)) {
+      const name = c.row.kind === "table" ? `${c.label} · ${formatDuration((c.row.billed_minutes ?? 0) * 60_000)}` : c.label;
+      // With no table time or items of its own, the table-hire line isn't there to carry the note.
+      lines.push({
+        uid: `c-${c.row.id}`,
+        catalogObjectId: null,
+        name,
+        quantity: 1,
+        basePriceCents: c.amountCents,
+        note: lines.length === 0 ? note : null,
+      });
+    }
+  }
   return {
-    lines: orderLines(bill.tableCents, tableHireVariationId, note, await getLiveItems(tx, s.id)),
+    lines,
     discount:
       bill.discountCents > 0 ? { uid: "discount", name: s.discount_name ?? "Discount", amountCents: bill.discountCents } : null,
   };
@@ -1784,6 +1836,7 @@ export async function discardCounterSale(actor: Actor, id: string, now = new Dat
       select count(*)::int as n from public.session_items where session_id = ${id} and removed_at is null`;
     if (s.items_cents !== 0 || (lines?.n ?? 0) > 0) throw refuse("Take everything off it first.");
     if (s.split_off_cents !== 0) throw refuse("This one has been split: merge the parts back first.");
+    if (s.combined_cents !== 0) throw refuse("This one has other bills on it: take them off first.");
     // Anything ever sent to the Terminal or to Square POS could still turn into a payment.
     if ((await getCheckouts(tx, id)).length > 0) throw refuse("A card request was sent for this one, so a manager needs to void it.");
     const [handoff] = await tx<{ id: string }[]>`
@@ -1940,7 +1993,7 @@ export async function mergeBack(actor: Actor, partId: string, now = new Date()):
     if (!ref) throw notFound("Session not found.");
     if (ref.kind !== "part" || !ref.split_of) throw conflict("Only a share of a split bill can be merged back.");
 
-    const parent = await mustLock(tx, ref.split_of);
+    const parent = await mustLock(tx, ref.split_of, { combined: true });
     const part = await mustLock(tx, partId);
     assertCan(part.status, "merge_back");
     if ((await getCheckouts(tx, part.id)).some((c) => isCheckoutLive(c.status))) {
@@ -1950,6 +2003,9 @@ export async function mergeBack(actor: Actor, partId: string, now = new Date()):
 
     if (parent.status === "paid") {
       throw conflict("The rest of this bill has been paid, so this share can't go back on it. Take payment for the share, or ask a manager to void it.");
+    }
+    if (parent.status === "combined") {
+      throw conflict("The bill this share came from has been put on another bill. Take it back off that bill first, then merge the share.");
     }
     if (parent.status !== "awaiting_payment") {
       throw conflict("The bill this share came from has been voided, so the share can't go back on it. Take payment for the share, or ask a manager to void it.");
@@ -1988,6 +2044,324 @@ export async function mergeBack(actor: Actor, partId: string, now = new Date()):
       reason: MERGED_REASON,
     });
   });
+}
+
+// ---------------------------------------------------------------------------
+// Combined bills
+// ---------------------------------------------------------------------------
+
+/** A bill can have this many others on it. Far more than a night's tables. */
+const MAX_COMBINED = 20;
+
+interface CombinedBill {
+  row: SessionRow;
+  label: string;
+  /** What it brought: its own total. */
+  amountCents: number;
+}
+
+/**
+ * The bills that have been put on `targetId`, oldest first: still waiting on its payment
+ * ("combined") or already paid by it.
+ */
+async function combinedOn(tx: Tx, targetId: string): Promise<CombinedBill[]> {
+  const rows = await tx<SessionRow[]>`
+    select * from public.sessions
+    where combined_into = ${targetId} and status in ('combined', 'paid')
+    order by opened_at, created_at, id`;
+  const out: CombinedBill[] = [];
+  for (const row of rows) out.push({ row, label: await billLabel(tx, row), amountCents: row.total_cents ?? 0 });
+  return out;
+}
+
+/**
+ * Puts one bill on another, so the two are paid as one: two tables, a table and a counter sale,
+ * a share of a split bill and whatever its owner bought at the counter. Both must be stopped and
+ * awaiting payment.
+ *
+ * Nothing on either bill is moved or rewritten. `sourceId` keeps its times, items, discount and
+ * total; it becomes "combined" (off its table, off the Unpaid list, nothing can be done to it) and
+ * its total is added to `targetId` as `combined_cents`. The bill that is paid is therefore exactly
+ * the two as they stood, added up: a discount on either still applies to that bill's own lines.
+ * `uncombineBill` puts everything back.
+ *
+ * One level only: a bill with others on it can't itself go on another (put each one on directly).
+ *
+ * Locks: the two bills are strangers until this commits, so there is no "parent first" to follow;
+ * the lower id is locked first, and two iPads combining the same pair in opposite directions can't
+ * deadlock. From then on every path that holds both takes the bill that stays first. The pairs
+ * that already have an order of their own (a share and the bill it came from; a bill and the one
+ * it is already on) are turned away before any lock is taken, so this never takes them backwards.
+ */
+export async function combineBills(actor: Actor, targetIdIn: string, sourceIdIn: string): Promise<void> {
+  if (!UUID_RE.test(targetIdIn) || !UUID_RE.test(sourceIdIn)) throw notFound("Session not found.");
+  const targetId = targetIdIn.toLowerCase();
+  const sourceId = sourceIdIn.toLowerCase();
+  if (targetId === sourceId) throw badRequest("Pick a different bill to put on this one.");
+  const TARGET_IS_PART = "Nothing can be added to a share of a split bill. Put the share on the other bill instead.";
+  const SOURCE_IS_ITS_PART = "That is a share of this bill. Merge it back instead.";
+  await withTx(async (tx) => {
+    // Unlocked read. `kind` and `split_of` never change, so a refusal on them is final; a bill
+    // seen here as already on another is checked again under the locks.
+    const refs = await tx<Pick<SessionRow, "id" | "kind" | "split_of" | "status">[]>`
+      select id, kind, split_of, status from public.sessions where id in (${targetId}, ${sourceId})`;
+    const targetRef = refs.find((r) => r.id === targetId);
+    const sourceRef = refs.find((r) => r.id === sourceId);
+    if (!targetRef || !sourceRef) throw notFound("Session not found.");
+    if (targetRef.kind === "part") throw conflict(TARGET_IS_PART);
+    if (sourceRef.split_of === targetId) throw conflict(SOURCE_IS_ITS_PART);
+    if (targetRef.status === "combined") throw conflict(COMBINED_MESSAGE);
+    if (sourceRef.status === "combined") throw conflict("That bill is already on another bill.");
+
+    const first = await mustLock(tx, targetId < sourceId ? targetId : sourceId, { combined: true });
+    const second = await mustLock(tx, targetId < sourceId ? sourceId : targetId, { combined: true });
+    const target = first.id === targetId ? first : second;
+    const source = first.id === targetId ? second : first;
+
+    // The bill that stays.
+    if (target.status === "combined") throw conflict(COMBINED_MESSAGE);
+    if (target.status === "running" || target.status === "paused") {
+      throw conflict("Stop this table first. Bills are put together once they have been stopped.");
+    }
+    assertCan(target.status, "combine");
+
+    // The bill going onto it.
+    const what = await billLabel(tx, source);
+    if (source.status === "combined") throw conflict(`${what} is already on another bill.`);
+    if (source.status === "running" || source.status === "paused") throw conflict(`${what} is still running. Stop it first.`);
+    if (source.status === "paid") throw conflict(`${what} has already been paid.`);
+    assertCan(source.status, "combine");
+    if (source.combined_cents > 0) {
+      throw conflict(`${what} has other bills on it. Take them off it first, then put each one on this bill.`);
+    }
+    // A fee counts as paid, at its full price, when its line sits on a paid bill (comps.ts). Here
+    // the money would be taken on another bill, which can be discounted, split or part refunded.
+    if (await hasCompEntryFees(tx, source.id)) {
+      throw conflict("That sale has comp entry fees on it, so it can't go on another bill. Open that sale and put this bill on it instead.");
+    }
+
+    // Nothing that could still take the old amount of either.
+    if ((await getCheckouts(tx, target.id)).some((c) => isCheckoutLive(c.status))) throw conflict(CHECKOUT_LIVE_MESSAGE);
+    if ((await getCheckouts(tx, source.id)).some((c) => isCheckoutLive(c.status))) {
+      throw conflict(`Cancel the card request on the Terminal for ${what} first.`);
+    }
+    await refuseDuringCashHandoff(tx, target);
+    await refuseDuringCashHandoff(tx, source, what);
+
+    const [standing] = await tx<{ n: number }[]>`
+      select count(*)::int as n from public.sessions where combined_into = ${target.id} and status = 'combined'`;
+    if ((standing?.n ?? 0) >= MAX_COMBINED) throw conflict(`A bill can have ${MAX_COMBINED} others on it at most.`);
+
+    // Both as they stand right now.
+    const amount = (await repriceBill(tx, source, actor)).totalCents;
+    if (amount <= 0) throw conflict(`There's nothing to pay on ${what}.`);
+    const before = await repriceBill(tx, target, actor);
+    if (target.combined_cents + amount > MAX_ITEMS_CENTS) throw conflict("That's more than one bill can hold.");
+
+    await tx`
+      update public.sessions set status = 'combined', combined_into = ${target.id}, current_table_id = null
+      where id = ${source.id}`;
+    const after = await repriceBill(tx, { ...target, combined_cents: target.combined_cents + amount }, actor, { changed: true });
+    if (after.totalCents !== before.totalCents + amount) {
+      // Can't happen: the discount and the split are on the bill's own lines, which this doesn't
+      // touch. If it ever did, money would appear or vanish, so nothing is kept.
+      throw new Error(`combining ${source.id} into ${target.id} does not add up: ${after.totalCents} != ${before.totalCents} + ${amount}`);
+    }
+
+    const onto = await billLabel(tx, target, before.intervals);
+    await audit(tx, {
+      ...by(actor),
+      action: "session.combine",
+      entity: "session",
+      entityId: target.id,
+      before: { total_cents: before.totalCents, combined_cents: target.combined_cents },
+      after: { bill_id: source.id, label: what, amount_cents: amount, combined_cents: after.combinedCents, total_cents: after.totalCents },
+    });
+    await audit(tx, {
+      ...by(actor),
+      action: "session.combined",
+      entity: "session",
+      entityId: source.id,
+      before: auditView(source),
+      after: { status: "combined", combined_into: target.id, onto, total_cents: amount, current_table_id: null },
+    });
+  });
+}
+
+/**
+ * Takes a bill back off the one it was put on. It is awaiting payment again, on the Unpaid list
+ * (its table was freed when it was combined), for exactly what it was; the other bill drops by
+ * the same amount. Only while the bill it is on is unpaid: once that has been paid, a manager
+ * reverses the payment first.
+ *
+ * Locks the bill it is on first and then this one. Every path that holds both takes them in that
+ * order (see `combineBills` for the one exception and why it is safe).
+ */
+export async function uncombineBill(actor: Actor, sourceId: string): Promise<void> {
+  if (!UUID_RE.test(sourceId)) throw notFound("Session not found.");
+  const PAID = "This bill was paid on another bill, so it can't come off it now. A manager can reverse that bill's payment first.";
+  await withTx(async (tx) => {
+    // Unlocked read, only to learn which bill to lock first.
+    const [ref] = await tx<{ status: SessionRow["status"]; combined_into: string | null }[]>`
+      select status, combined_into from public.sessions where id = ${sourceId}`;
+    if (!ref) throw notFound("Session not found.");
+    if (ref.status === "paid" && ref.combined_into) throw conflict(PAID);
+    if (ref.status !== "combined" || !ref.combined_into) throw conflict("This bill isn't on another bill.");
+
+    const target = await mustLock(tx, ref.combined_into);
+    const source = await mustLock(tx, sourceId, { combined: true });
+    // It may have been taken off, or paid with the other bill, while this waited for the locks.
+    if (source.status === "paid" && source.combined_into) throw conflict(PAID);
+    if (source.combined_into !== target.id) throw conflict("This bill isn't on that bill any more.");
+    assertCan(source.status, "uncombine");
+    if (target.status !== "awaiting_payment") {
+      throw new Error(`bill ${source.id} is combined into ${target.id}, which is ${target.status}`);
+    }
+    if ((await getCheckouts(tx, target.id)).some((c) => isCheckoutLive(c.status))) {
+      throw conflict("The bill this one is on is on the Terminal. Cancel that card request first.");
+    }
+    await refuseDuringCashHandoff(tx, target, "the bill this one is on");
+
+    const amount = source.total_cents ?? 0;
+    if (amount <= 0 || amount > target.combined_cents) {
+      throw new Error(`bill ${source.id} (${amount}) does not fit what is combined on ${target.id} (${target.combined_cents})`);
+    }
+
+    await tx`update public.sessions set status = 'awaiting_payment', combined_into = null where id = ${source.id}`;
+    // Refused (nothing is kept) if shares split off the other bill since would be left with more
+    // than it holds.
+    const after = await repriceBill(tx, { ...target, combined_cents: target.combined_cents - amount }, actor, { changed: true });
+
+    const what = await billLabel(tx, source);
+    await audit(tx, {
+      ...by(actor),
+      action: "session.uncombine",
+      entity: "session",
+      entityId: target.id,
+      before: { total_cents: target.total_cents, combined_cents: target.combined_cents },
+      after: { bill_id: source.id, label: what, amount_cents: amount, combined_cents: after.combinedCents, total_cents: after.totalCents },
+    });
+    await audit(tx, {
+      ...by(actor),
+      action: "session.uncombined",
+      entity: "session",
+      entityId: source.id,
+      before: auditView(source),
+      after: { status: "awaiting_payment", combined_into: null, was_on: target.id, total_cents: amount },
+    });
+  });
+}
+
+/**
+ * A bill has just been paid: the bills put on it are paid with it. Each becomes `paid` with the
+ * same method and time and `settled_cents` 0, because the money was collected on `target`, not on
+ * them. That is what lets the rest of the app treat them as any paid bill: their items come off
+ * Square's stock, and a member on one gets the visit (or spends the reward) it earned.
+ *
+ * Called from every place a bill becomes paid (markPaid and applyCheckoutState here, pos-cash.ts),
+ * in that transaction and with `target`'s lock held. `target` is the row as it was before.
+ */
+export async function settleCombined(
+  tx: Tx,
+  target: Pick<SessionRow, "id" | "combined_cents">,
+  how: { method: SettledMethod; via: SettledVia; by: string | null; at: Date },
+  who: { actorStaffId: string | null; deviceLabel: string | null },
+): Promise<void> {
+  // The usual bill has nothing on it: no query at all.
+  if (target.combined_cents <= 0) return;
+  const rows = await tx<{ id: string }[]>`
+    select id from public.sessions where combined_into = ${target.id} and status = 'combined' order by id`;
+  for (const { id } of rows) {
+    const s = await lockSession(tx, id);
+    if (!s || s.status !== "combined" || s.combined_into !== target.id) continue;
+    await tx`
+      update public.sessions set
+        status = 'paid', settled_method = ${how.method}, settled_via = ${how.via}, settled_by = ${how.by},
+        settled_at = ${how.at}, settled_cents = 0
+      where id = ${s.id}`;
+    await audit(tx, {
+      ...who,
+      action: "session.paid_combined",
+      entity: "session",
+      entityId: s.id,
+      before: auditView(s),
+      after: {
+        status: "paid",
+        paid_on: target.id,
+        settled_method: how.method,
+        settled_via: how.via,
+        settled_at: how.at,
+        settled_cents: 0,
+        total_cents: s.total_cents,
+      },
+    });
+    // Never stops the payment (see loyalty.ts).
+    await loyaltyOnPaid(tx, s, how.at);
+  }
+}
+
+/**
+ * The other half of `settleCombined`: `target`'s payment has just been reversed, so the bills that
+ * were paid on it are unpaid with it again. They stay on it ("combined"), exactly as they were
+ * before it was paid. Returns their ids for the audit row.
+ */
+async function unsettleCombined(tx: Tx, target: SessionRow, actor: Actor, manager: Manager, reason: string): Promise<string[]> {
+  if (target.combined_cents <= 0) return [];
+  const rows = await tx<{ id: string }[]>`
+    select id from public.sessions where combined_into = ${target.id} and status = 'paid' order by id`;
+  const done: string[] = [];
+  for (const { id } of rows) {
+    const s = await lockSession(tx, id);
+    if (!s || s.status !== "paid" || s.combined_into !== target.id) continue;
+    await tx`
+      update public.sessions set
+        status = 'combined', settled_method = null, settled_via = null, settled_by = null, settled_at = null,
+        settled_cents = null
+      where id = ${s.id}`;
+    await loyaltyOnReverse(tx, s, actor, manager);
+    await audit(tx, {
+      ...by(actor),
+      approvedByStaffId: manager.id,
+      action: "session.reverse_paid_combined",
+      entity: "session",
+      entityId: s.id,
+      before: auditView(s),
+      after: { status: "combined", combined_into: target.id },
+      reason,
+    });
+    done.push(s.id);
+  }
+  return done;
+}
+
+/**
+ * `target` has just been voided with bills still on it (see `voidSession` for the one case where
+ * that is allowed): they are written off with it, by the same manager and for the same reason.
+ * Each keeps `combined_into`, so the record still says which bill it went with. Returns their ids.
+ */
+async function voidCombined(tx: Tx, target: SessionRow, actor: Actor, manager: Manager, reason: string, now: Date): Promise<string[]> {
+  const rows = await tx<{ id: string }[]>`
+    select id from public.sessions where combined_into = ${target.id} and status = 'combined' order by id`;
+  const done: string[] = [];
+  for (const { id } of rows) {
+    const s = await lockSession(tx, id);
+    if (!s || s.status !== "combined" || s.combined_into !== target.id) continue;
+    await tx`
+      update public.sessions set status = 'void', voided_at = ${now}, voided_by = ${manager.id}, void_reason = ${reason}
+      where id = ${s.id}`;
+    await audit(tx, {
+      ...by(actor),
+      approvedByStaffId: manager.id,
+      action: "session.void_combined",
+      entity: "session",
+      entityId: s.id,
+      before: auditView(s),
+      after: { status: "void", voided_with: target.id, voided_by: manager.id },
+      reason,
+    });
+    done.push(s.id);
+  }
+  return done;
 }
 
 // ---------------------------------------------------------------------------
@@ -2072,6 +2446,7 @@ export async function markPaid(
     });
     // The member's visit, or the reward on the bill. Never stops the payment (see loyalty.ts).
     const loyalty = await loyaltyOnPaid(tx, s, now);
+    await settleCombined(tx, s, { method, via: "staff", by: actor.staffId, at: now }, by(actor));
     const warnings = [...live.warnings];
     if (live.cancelPending) {
       warnings.push("The Terminal was still cancelling the card request. If the customer taps their card anyway, the app will flag it.");
@@ -2137,6 +2512,15 @@ export async function voidSession(
   const result = await withTx<{ kind: "voided" } | { kind: "already_paid_by_card" } | Refused>(async (tx) => {
     const s = await mustLock(tx, id);
     assertCan(s.status, "void");
+    // Voiding it would write the bills on it off with it, without anyone having looked at them: they
+    // come off first. The one case where they can't is when shares split off this bill have taken
+    // more than its own lines hold (what is left is less than the bills on it brought), and a paid
+    // share can't be merged back. Then this void is the only way to close what is left, and the
+    // bills on it are written off with it.
+    const withCombined = s.combined_cents > 0;
+    if (withCombined && (s.total_cents ?? 0) >= s.combined_cents) {
+      throw conflict("This bill has other bills on it. Take them off first (they go back to the Unpaid list), then void it.");
+    }
     if (s.status === "awaiting_payment") {
       const live = await cancelLiveCheckouts(tx, s, actor);
       if (live.completed) return { kind: "already_paid_by_card" } as const;
@@ -2152,6 +2536,7 @@ export async function voidSession(
         closed_at = coalesce(closed_at, ${now}), closed_by = coalesce(closed_by, ${actor.staffId}),
         voided_at = ${now}, voided_by = ${manager.id}, void_reason = ${reason}
       where id = ${id}`;
+    const carried = withCombined ? await voidCombined(tx, s, actor, manager, reason, now) : [];
     await audit(tx, {
       ...by(actor),
       approvedByStaffId: manager.id,
@@ -2159,7 +2544,7 @@ export async function voidSession(
       entity: "session",
       entityId: id,
       before: auditView(s),
-      after: { status: "void", voided_by: manager.id },
+      after: { status: "void", voided_by: manager.id, combined: carried.length ? carried : undefined },
       reason,
     });
     return { kind: "voided" } as const;
@@ -2173,6 +2558,8 @@ export async function reversePaid(actor: Actor, manager: Manager, id: string, re
   await withTx(async (tx) => {
     const s = await mustLock(tx, id);
     assertCan(s.status, "reverse_paid");
+    // No payment of its own to reverse: the money was taken on the bill it is on.
+    if (s.combined_into) throw conflict("This bill was paid on another bill. Reverse that bill's payment instead.");
     // A refund has sent (or is sending) money back against this payment. Reopening the bill would
     // let it be paid and refunded all over again, and for cash the outbox would refund the whole
     // sale on top. Refunds are written under this same lock, so the check can't be raced. A refund
@@ -2189,6 +2576,8 @@ export async function reversePaid(actor: Actor, manager: Manager, id: string, re
     const squareCash = s.settled_method === "cash" ? await markCashReversed(tx, id) : null;
     // The visit it earned, or the reward it used, goes back. Never stops the reversal (see loyalty.ts).
     await loyaltyOnReverse(tx, s, actor, manager);
+    // The bills that were paid on this one are unpaid again with it, and stay on it.
+    const combined = await unsettleCombined(tx, s, actor, manager, reason);
     await audit(tx, {
       ...by(actor),
       approvedByStaffId: manager.id,
@@ -2196,7 +2585,7 @@ export async function reversePaid(actor: Actor, manager: Manager, id: string, re
       entity: "session",
       entityId: id,
       before: auditView(s),
-      after: { status: "awaiting_payment", square_cash: squareCash ?? undefined },
+      after: { status: "awaiting_payment", square_cash: squareCash ?? undefined, combined: combined.length ? combined : undefined },
       reason,
     });
   });

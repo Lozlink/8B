@@ -8,7 +8,8 @@ import { api } from "@/lib/client/api";
 import { useLoad } from "@/lib/client/use-load";
 import { authRedirect, errorMessage } from "@/lib/client/errors";
 import { useFloor } from "@/lib/client/floor-context";
-import { adjustmentsSummary, billName, itemCount, itemsLabel, sessionBill } from "@/lib/client/bill-view";
+import { billName, itemCount, itemsLabel, sessionBill } from "@/lib/client/bill-view";
+import { summaryNote } from "@/lib/client/combine-view";
 import { checkoutLabel, sessionSpan } from "@/lib/client/session-view";
 import type { SessionDTO } from "@/lib/domain/types";
 import { formatDateTime, formatTime } from "@/lib/format";
@@ -53,7 +54,7 @@ export function UnpaidView() {
             const span = s.kind === "table" ? sessionSpan(s) : { start: s.openedAt, end: null };
             const sub = checkoutLabel(s);
             const bill = sessionBill(s);
-            const adjustments = bill ? adjustmentsSummary(bill) : null;
+            const adjustments = bill ? summaryNote(bill, s) : null;
             return (
               <li key={s.id}>
                 <button

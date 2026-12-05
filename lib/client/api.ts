@@ -291,6 +291,27 @@ export const api = {
   mergeBack: (partId: string) => post<{ ok: true }>(`/api/sessions/${enc(partId)}/merge-back`),
 
   /**
+   * Puts bill `billId` on bill `id`, so the two are paid as one (two tables, a table and a counter
+   * sale, a share and something bought at the counter). Both must be stopped and awaiting payment.
+   * `id` stays and its total goes up by exactly what `billId` owed (`SessionDTO.combined` lists
+   * it); `billId` becomes status "combined": it leaves its table and the Unpaid list, and nothing
+   * can be done to it until it is taken back off. Neither bill's own lines or discount change.
+   * Paying `id` pays both.
+   * 409 (the message says which and why) when: either bill is running, paid, void or already on
+   * another bill; `id` is a share of a split bill; `billId` has bills on it, comp entry fees on
+   * it, or nothing to pay; either has a card request on the Terminal or a Square POS cash sale
+   * under way.
+   */
+  combine: (id: string, billId: string) => post<{ ok: true }>(`/api/sessions/${enc(id)}/combine`, { billId }),
+  /**
+   * Takes a combined bill (`SessionDTO.combinedInto` set, status "combined") back off the bill it
+   * is on. It is awaiting payment again, on the Unpaid list, for what it was. 409 once the bill it
+   * is on has been paid (a manager reverses that payment first), or while that bill has a card
+   * request on the Terminal or a Square POS cash sale under way.
+   */
+  uncombine: (billId: string) => post<{ ok: true }>(`/api/sessions/${enc(billId)}/uncombine`),
+
+  /**
    * Prints a receipt for a paid bill on the Square Terminal. Returns once Square has accepted the
    * request; the Terminal prints when it is free. 409 if the bill can't have one printed
    * (SessionDTO.canPrintReceipt says so beforehand).

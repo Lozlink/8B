@@ -8,7 +8,7 @@
  *   400 bad_request        — not a YouTube link, a video that can't play here, a query too short
  *   409 conflict           — that song is already waiting or queued
  *   423 requests_closed    — staff have switched requests off
- *   429 too_many_attempts  — this phone has sent enough for now, or the list is full
+ *   429 too_many_attempts  — this phone (or this address) has sent enough for now, or the list is full
  *   503 search_unavailable — search is off or used up for today: paste a link instead
  *   502 youtube_error      — YouTube didn't answer
  */
@@ -36,7 +36,8 @@ async function call<T>(method: "GET" | "POST", path: string, body?: unknown): Pr
       headers: body === undefined ? undefined : { "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: "no-store",
-      credentials: "omit",
+      // Same-origin, so the browser keeps and sends the cookie that tells this phone from others.
+      credentials: "same-origin",
       signal: controller.signal,
     });
     text = await res.text();

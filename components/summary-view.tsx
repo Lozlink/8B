@@ -300,7 +300,10 @@ export function SummaryView() {
         </>
       )}
 
-      {detailId ? <SessionDetailSheet sessionId={detailId} onClose={() => { setDetailId(null); void load(); }} /> : null}
+      {detailId ? (
+        // Keyed, so opening another bill from this one starts the sheet again and never shows the last bill's figures.
+        <SessionDetailSheet key={detailId} sessionId={detailId} onOpen={setDetailId} onClose={() => { setDetailId(null); void load(); }} />
+      ) : null}
 
       {checking ? (
         <ActionDialog

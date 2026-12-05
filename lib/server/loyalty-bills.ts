@@ -20,7 +20,7 @@ import {
   type LoyaltyContext,
   type MemberLockRow,
 } from "./loyalty";
-import type { SessionRow } from "./repo";
+import { COMBINED_MESSAGE, type SessionRow } from "./repo";
 import { billLabel, mustLock, repriceBill, requireDiscountable } from "./sessions";
 
 /*
@@ -338,10 +338,11 @@ export async function useReward(actor: Actor, sessionId: string, opts: { replace
 // Removing a member (Admin → Loyalty; a manager, with a reason)
 // ---------------------------------------------------------------------------
 
+/** The member's bills that haven't been paid, including one that is waiting on another bill it was put on. */
 async function unpaidBillsOf(q: Db, memberId: string): Promise<string[]> {
   const rows = await q<{ id: string }[]>`
     select id from public.sessions
-    where loyalty_member_id = ${memberId} and status in ('running', 'paused', 'awaiting_payment')
+    where loyalty_member_id = ${memberId} and status in ('running', 'paused', 'awaiting_payment', 'combined')
     order by id`;
   return rows.map((r) => r.id);
 }
@@ -351,6 +352,10 @@ async function unpaidBillsOf(q: Db, memberId: string): Promise<string[]> {
  * come off every unpaid bill (with their reward, if one is on it). Their past visits stay as
  * counts. If one of those bills can't be changed right now, nothing is changed and the 409 names
  * the bill. Can't be undone.
+ *
+ * A bill that has been put on another one counts as unpaid. The member comes off it like any
+ * other, but a reward on it is that bill's discount, and its amount is part of what the other
+ * bill owes: that one is refused until the bill is taken back off.
  */
 export async function removeMember(actor: Actor, m: Manager, memberId: string, reasonIn: string): Promise<void> {
   const reason = loyaltyReason(reasonIn);
@@ -362,8 +367,8 @@ export async function removeMember(actor: Actor, m: Manager, memberId: string, r
     const found = await unpaidBillsOf(tx, memberId);
     const bills: SessionRow[] = [];
     for (const id of found) {
-      const s = await mustLock(tx, id);
-      if (s.loyalty_member_id === memberId && UNPAID.includes(s.status)) bills.push(s);
+      const s = await mustLock(tx, id, { combined: true });
+      if (s.loyalty_member_id === memberId && (UNPAID.includes(s.status) || s.status === "combined")) bills.push(s);
     }
     const member = await lockMember(tx, memberId);
     if (!member) throw notFound(MEMBER_NOT_FOUND);
@@ -376,6 +381,7 @@ export async function removeMember(actor: Actor, m: Manager, memberId: string, r
 
     for (const s of bills) {
       try {
+        if (s.status === "combined" && s.loyalty_reward) throw conflict(COMBINED_MESSAGE);
         await takeMemberOff(tx, s, actor, m, `Member removed: ${reason}`.slice(0, 500));
       } catch (e) {
         if (!(e instanceof AppError)) throw e;

@@ -8,9 +8,14 @@
  *                       ◀─continue──┘ (still on its table, nothing paid or split)
  *                                         │                                             │
  *            void (manager) ◀─────────────┘                 reverse (manager) ◀────────┘
+ *
+ * A bill awaiting payment can also be put on another one ("combine"): it becomes `combined` and is
+ * paid there. It leaves that status in two ways only: taken back off (awaiting_payment again), or
+ * the bill it is on is paid (paid with it; reversing that payment makes it `combined` again).
+ * Nothing else can be done to a combined bill.
  */
 
-export const SESSION_STATUSES = ["running", "paused", "awaiting_payment", "paid", "void"] as const;
+export const SESSION_STATUSES = ["running", "paused", "awaiting_payment", "combined", "paid", "void"] as const;
 export type SessionStatus = (typeof SESSION_STATUSES)[number];
 
 export type SessionAction =
@@ -34,6 +39,8 @@ export type SessionAction =
   | "remove_discount"
   | "split"
   | "merge_back"
+  | "combine"
+  | "uncombine"
   | "discard"
   | "refund"
   | "print_receipt"
@@ -45,6 +52,8 @@ export type SessionAction =
  *   - a counter sale or a part has no timer: no pause / resume / stop / transfer / edit_times
  *   - a part takes no items, discount or further split; only a part can be merged back
  *   - only a counter sale with nothing on it can be discarded
+ *   - `combine` is asked of both bills: the one that stays and the one put on it. A part can be put
+ *     on another bill but can't take one
  */
 const ALLOWED_FROM: Record<SessionAction, readonly SessionStatus[]> = {
   add_item: ["running", "paused", "awaiting_payment"],
@@ -53,6 +62,8 @@ const ALLOWED_FROM: Record<SessionAction, readonly SessionStatus[]> = {
   remove_discount: ["running", "paused", "awaiting_payment"],
   split: ["awaiting_payment"],
   merge_back: ["awaiting_payment"],
+  combine: ["awaiting_payment"],
+  uncombine: ["combined"],
   discard: ["awaiting_payment"],
   refund: ["paid"],
   print_receipt: ["paid"],
@@ -99,6 +110,7 @@ export const STATUS_LABEL: Record<SessionStatus, string> = {
   running: "Running",
   paused: "Paused",
   awaiting_payment: "Awaiting payment",
+  combined: "On another bill",
   paid: "Paid",
   void: "Void",
 };
@@ -124,6 +136,8 @@ const ACTION_LABEL: Record<SessionAction, string> = {
   remove_discount: "take the discount off",
   split: "split",
   merge_back: "merge back",
+  combine: "combine",
+  uncombine: "take off another bill",
   discard: "discard",
   refund: "refund",
   print_receipt: "print a receipt for",

@@ -54,33 +54,49 @@ export interface BillAdjustments {
   discountCents?: number;
   /** Money moved onto parts split off this bill. */
   splitOffCents?: number;
+  /** What other bills put on this one brought with them (each one's own total). */
+  combinedCents?: number;
+  /** The GST already inside `combinedCents`: each of those bills works out its own. */
+  combinedGstCents?: number;
 }
 
 /**
- * The bill: totalCents = tableCents + itemsCents − discountCents − splitOffCents.
+ * The bill: totalCents = tableCents + itemsCents − discountCents + combinedCents − splitOffCents.
  *
- * GST is one eleventh of the taxed share of what is left to pay: the discount and any split come
- * off taxed and GST-free lines in proportion. For the usual bill, where everything is taxed, that
- * is simply one eleventh of the total.
+ * The discount belongs to this bill's own table time and items; bills put on this one arrive
+ * already worked out and are only added. A split takes money off the whole of it.
+ *
+ * GST is one eleventh of the taxed share of what is left to pay. On the bill's own lines the
+ * discount comes off taxed and GST-free lines in proportion (for the usual bill, where everything
+ * is taxed, that is simply one eleventh). Bills put on this one bring the GST each of them worked
+ * out. A split comes off all of it in proportion.
  */
 export function billTotals(tableCents: number, items: readonly BillItem[], adjust: BillAdjustments = {}): BillTotals & {
   discountCents: number;
   splitOffCents: number;
+  combinedCents: number;
 } {
   const all = itemsCents(items);
   const taxedItems = itemsCents(items.filter((i) => i.taxed));
   const base = tableCents + all;
   const discountCents = Math.min(adjust.discountCents ?? 0, base);
-  const splitOffCents = Math.min(adjust.splitOffCents ?? 0, base - discountCents);
-  const totalCents = base - discountCents - splitOffCents;
+  const combinedCents = Math.max(0, adjust.combinedCents ?? 0);
+  const gross = base - discountCents + combinedCents;
+  const splitOffCents = Math.min(adjust.splitOffCents ?? 0, gross);
+  const totalCents = gross - splitOffCents;
+  // How much of what is left came from other bills, and how much is this bill's own lines.
+  const combinedLeft = combinedCents === 0 ? 0 : Math.round((totalCents * combinedCents) / gross);
+  const ownLeft = totalCents - combinedLeft;
   const taxedBase = tableCents + taxedItems;
-  const taxedShare = base === 0 ? 0 : Math.round((totalCents * taxedBase) / base);
+  const taxedShare = base === 0 ? 0 : Math.round((ownLeft * taxedBase) / base);
+  const combinedGst = Math.min(combinedCents, Math.max(0, adjust.combinedGstCents ?? 0));
   return {
     tableCents,
     itemsCents: all,
     discountCents,
     splitOffCents,
+    combinedCents,
     totalCents,
-    gstCents: gstOf(taxedShare),
+    gstCents: gstOf(taxedShare) + (combinedCents === 0 ? 0 : Math.round((combinedGst * combinedLeft) / combinedCents)),
   };
 }

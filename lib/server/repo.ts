@@ -110,7 +110,7 @@ export interface SessionRow {
   billed_minutes: number | null;
   /**
    * What is owed on THIS bill once closed: table time + items_cents − discount_cents −
-   * split_off_cents. Only `repriceBill` (sessions.ts) works it out.
+   * split_off_cents + combined_cents. Only `repriceBill` (sessions.ts) works it out.
    */
   total_cents: number | null;
   /** Sum of the live (not removed) items on the bill. */
@@ -124,6 +124,10 @@ export interface SessionRow {
   split_off_cents: number;
   /** A part that was folded back into its bill (it is void, but not a write-off). */
   merged: boolean;
+  /** On a bill that was put on another ("combined"): that bill. Stays set once the two are paid. */
+  combined_into: string | null;
+  /** On the bill others were put on: the sum of what they brought (each one's own total). */
+  combined_cents: number;
   /** Square catalogue discount id; null with a discount set = typed in by a manager. */
   discount_id: string | null;
   discount_name: string | null;
@@ -256,6 +260,8 @@ export const PART_FALLBACK_LABEL = "Share of a split bill";
 export const DISCARD_REASON = "Empty counter sale";
 /** Why a merged-back part is void. */
 export const MERGED_REASON = "Merged back into the bill";
+/** What every action answers on a bill that has been put on another one. */
+export const COMBINED_MESSAGE = "This bill has been put on another bill and is paid there. Take it back off that bill to change it.";
 
 /**
  * Locks and returns a session row for the rest of the transaction. Must be called inside one.
@@ -379,6 +385,8 @@ export function auditView(s: SessionRow) {
     kind: s.kind === "table" ? undefined : s.kind,
     split_of: s.split_of ?? undefined,
     split_off_cents: s.split_off_cents || undefined,
+    combined_into: s.combined_into ?? undefined,
+    combined_cents: s.combined_cents || undefined,
     discount: s.discount_kind
       ? { id: s.discount_id, name: s.discount_name, kind: s.discount_kind, value: s.discount_value, cents: s.discount_cents }
       : undefined,

@@ -9,6 +9,7 @@ import {
   addItem,
   cancelCheckout,
   chargeCard,
+  combineBills,
   discardCounterSale,
   editTimes,
   mergeBack,
@@ -26,6 +27,7 @@ import {
   stopSession,
   syncCheckout,
   transferSession,
+  uncombineBill,
   voidSession,
 } from "@/lib/server/sessions";
 import { checkCashHandoff, markPaidCheckingPos, startCashHandoff } from "@/lib/server/pos-cash";
@@ -68,6 +70,7 @@ const discountBody = z.object({
   managerPin: pin.optional(),
 });
 const splitBody = z.object({ ways: z.number().optional(), amountCents: z.number().optional(), expectedTotalCents: expectedTotal });
+const combineBody = z.object({ billId: uuid });
 const refundBody = managerAction.extend({
   amountCents: z.number().int("Enter the amount in whole cents").positive("Enter the amount to refund"),
   // Made by the screen once per refund the manager means to make, and sent again on any retry.
@@ -185,6 +188,16 @@ export const POST = handler(async (req: Request, ctx: RouteContext<"/api/session
     }
     case "merge-back":
       await mergeBack(actor, id);
+      return ok(OK);
+    case "combine": {
+      // `id` is the bill that stays; `billId` is put on it.
+      const b = await readJson(req, combineBody);
+      await combineBills(actor, id, b.billId);
+      return ok(OK);
+    }
+    case "uncombine":
+      // `id` is the bill to take back off the one it is on.
+      await uncombineBill(actor, id);
       return ok(OK);
     case "void": {
       const b = await readJson(req, managerAction);

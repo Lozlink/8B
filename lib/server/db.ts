@@ -57,6 +57,7 @@ export const PG = {
   FOREIGN_KEY: "23503",
   INSUFFICIENT_PRIVILEGE: "42501",
   LOCK_NOT_AVAILABLE: "55P03",
+  DEADLOCK: "40P01",
 } as const;
 
 export function pgCode(e: unknown): string | undefined {

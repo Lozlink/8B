@@ -43,7 +43,7 @@ export function rewardsRow(
 ): RewardsRowView {
   if (!settings?.on) return { kind: "hidden" };
   if (session.kind !== "table") return { kind: "hidden" };
-  if (session.status === "paid" || session.status === "void") return { kind: "hidden" };
+  if (session.status === "paid" || session.status === "void" || session.status === "combined") return { kind: "hidden" };
   const l = session.loyalty;
   if (!l) return { kind: "empty" };
   const m = l.member;

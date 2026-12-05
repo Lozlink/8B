@@ -118,17 +118,21 @@ export interface BillFacts {
   itemsCents: number;
   discountCents: number;
   splitOffCents: number;
+  /** What the bills put on this one brought. Only there when there are some. */
+  combinedCents?: number;
   totalCents: number | null;
 }
 
 /**
  * Checks, from the rows alone and without any of the server's own bill code, that a bill adds up:
  *
- *     total_cents = table time + items_cents − discount_cents − split_off_cents     (>= 0)
+ *     total_cents = table time + items_cents − discount_cents − split_off_cents + combined_cents     (>= 0)
  *
  * and that each stored term is what its source rows say: items_cents is the live lines,
  * discount_cents is the discount's kind and value applied to table time + items, split_off_cents
- * is the parts that still stand, and table time is the stored rates run over the stored intervals.
+ * is the parts that still stand, combined_cents is the totals of the bills put on it (waiting on
+ * its payment, paid by it, or void with it), and table time is the stored rates run over the stored
+ * intervals.
  * Call it after every change to a bill. Returns the terms.
  */
 export async function expectBillAddsUp(h: Harness, id: string): Promise<BillFacts> {
@@ -146,6 +150,18 @@ export async function expectBillAddsUp(h: Harness, id: string): Promise<BillFact
   expect(s.split_off_cents, `${tag}: split_off_cents is the parts that still stand`).toBe(standing);
   expect(s.split_off_cents).toBeGreaterThanOrEqual(0);
   expect(s.discount_cents).toBeGreaterThanOrEqual(0);
+
+  const on = await h.sql<{ total_cents: number | null; combined_cents: number }[]>`
+    select total_cents, combined_cents from public.sessions where combined_into = ${id}`;
+  const brought = on.reduce((a, c) => a + (c.total_cents ?? 0), 0);
+  expect(s.combined_cents, `${tag}: combined_cents is the bills put on it`).toBe(brought);
+  expect(on.every((c) => c.combined_cents === 0), `${tag}: a bill on another has none on it`).toBe(true);
+  if (s.combined_into) {
+    expect(["combined", "paid", "void"], `${tag}: only a bill waiting on another, paid by it, or void with it points at one`).toContain(s.status);
+    expect(s.combined_cents, `${tag}: a bill on another has none on it`).toBe(0);
+    expect(s.current_table_id, `${tag}: a bill on another has left its table`).toBeNull();
+  }
+  if (s.kind === "part") expect(brought, `${tag}: nothing is put on a part`).toBe(0);
 
   if (s.kind === "part") {
     expect(s.split_of, `${tag}: a part has a parent`).toBeTruthy();
@@ -166,6 +182,7 @@ export async function expectBillAddsUp(h: Harness, id: string): Promise<BillFact
   if (s.status === "running" || s.status === "paused") {
     expect(s.total_cents, `${tag}: no total until it stops`).toBeNull();
     expect(s.discount_cents, `${tag}: the discount is worked out at stop`).toBe(0);
+    expect(brought, `${tag}: only a stopped bill has bills on it`).toBe(0);
     return { tableCents: 0, itemsCents, discountCents: 0, splitOffCents: standing, totalCents: null };
   }
   if (s.total_cents === null) {
@@ -205,11 +222,19 @@ export async function expectBillAddsUp(h: Harness, id: string): Promise<BillFact
     expect(s.discount_cents, `${tag}: no discount, nothing off`).toBe(0);
   }
 
-  expect(s.total_cents, `${tag}: total = table ${tableCents} + items ${itemsCents} − discount ${s.discount_cents} − split off ${s.split_off_cents}`).toBe(
-    base - s.discount_cents - s.split_off_cents,
-  );
+  expect(
+    s.total_cents,
+    `${tag}: total = table ${tableCents} + items ${itemsCents} − discount ${s.discount_cents} − split off ${s.split_off_cents} + combined ${s.combined_cents}`,
+  ).toBe(base - s.discount_cents - s.split_off_cents + s.combined_cents);
   expect(s.total_cents).toBeGreaterThanOrEqual(0);
-  return { tableCents, itemsCents, discountCents: s.discount_cents, splitOffCents: s.split_off_cents, totalCents: s.total_cents };
+  return {
+    tableCents,
+    itemsCents,
+    discountCents: s.discount_cents,
+    splitOffCents: s.split_off_cents,
+    ...(s.combined_cents > 0 ? { combinedCents: s.combined_cents } : {}),
+    totalCents: s.total_cents,
+  };
 }
 
 /** `expectBillAddsUp` for a bill and every part ever split off it (merged-back ones too). */

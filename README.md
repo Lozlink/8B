@@ -164,6 +164,7 @@ Rebuild only when something in `ios/` or `capacitor.config.ts` changes. `ios/App
   - A card payment that completes after a cash mark-paid is recorded as a payment conflict.
   - Marking paid while a checkout is live cancels it first. If Square says it already completed, the session is recorded as paid by card, and staff are told not to take cash.
 - **Leave unpaid** frees the table and moves the bill to the Unpaid list.
+- **Two bills, one payment.** On a stopped bill, **Add another bill** puts any other unpaid bill on it: a second table, a counter sale, a share of a split bill. The bill that was added leaves its table and the Unpaid list, and is paid when the first one is. Nothing on either bill changes, and a discount stays with the bill it was given to, so the amount to pay is the two bills added up. **Take off** puts it back on the Unpaid list. Square is sent the first bill's own lines and one line for each bill added to it.
 
 **Launch fallback:** if the Terminal push isn't ready, leave the Terminal unpaired. Staff key the amount into Square POS ("Table hire", variable price) and tap Mark paid. Everything else works the same.
 
@@ -220,6 +221,7 @@ Rebuild only when something in `ios/` or `capacitor.config.ts` changes. `ios/App
 - `terminal_checkouts` keeps every Terminal attempt. These are the same kind of ID as `square_checkout_id`; there are still no payment or card IDs.
 - `settled_via` has a third value, `square_api`. It records "paid, confirmed by asking Square" (when a webhook was late or lost), as distinct from the webhook itself.
 - `settings.business_day_start` (default 06:00) makes the cut-over in §11 configurable.
+- A sixth session status, `combined`: the bill has been put on another bill (`sessions.combined_into`) and is paid there. It becomes `paid` when that bill is.
 - Device enrolment (`devices`) and `login_attempts` were added to protect PIN login on a public URL.
 - A stop that comes to $0 (zero time or within the grace period) is closed as a void with the reason "No charge". It stays visible in the daily summary.
 - A paid session can't be voided directly. A manager reverses it first, so the trail shows both steps.

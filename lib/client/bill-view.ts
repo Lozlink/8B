@@ -72,6 +72,8 @@ export interface BillView extends BillTotals {
   discountCents: number;
   /** Money moved onto parts split off this bill (they are paid separately). */
   splitOffCents: number;
+  /** What the bills put on this one add to it (`SessionDTO.combined`). */
+  combinedCents: number;
   /** The discount on the bill, if any (its `cents` is exact only once the session is stopped). */
   discount: BillDiscountDTO | null;
   /** true while the table is still running: table time and the discount are worked out live. */
@@ -90,12 +92,13 @@ export interface BillViewInput {
 
 /**
  * The bill for a session, whatever its status.
- *   total = table time + items − discount − paid separately (never below 0)
+ *   total = table time + items − discount + other bills put on it − paid separately (never below 0)
  *
  * Running or paused: table time is the live estimate and the discount is worked out from it with
  * `discountCentsFor` (the server stores 0 until the session stops); `estimate` is true.
  * Stopped: the stored total is authoritative, so table time is whatever is left once items, the
- * discount and the split-off part are put back.
+ * discount and the split-off part are put back and the bills put on it are taken out. (Only a
+ * stopped bill can have bills on it.)
  * Null when there is nothing to work from yet.
  */
 export function sessionBill(s: SessionDTO, input: BillViewInput = {}): BillView | null {
@@ -104,6 +107,7 @@ export function sessionBill(s: SessionDTO, input: BillViewInput = {}): BillView 
   let tableCents: number;
   let discountCents: number;
   let splitOffCents = 0;
+  let combinedCents = 0;
 
   if (live) {
     const t = input.liveTableCents !== undefined ? input.liveTableCents : (input.storedTableCents ?? null);
@@ -113,7 +117,8 @@ export function sessionBill(s: SessionDTO, input: BillViewInput = {}): BillView 
   } else if (s.totalCents !== null) {
     discountCents = s.discount?.cents ?? 0;
     splitOffCents = s.splitOffCents;
-    tableCents = Math.max(0, s.totalCents - items + discountCents + splitOffCents);
+    combinedCents = s.combinedCents;
+    tableCents = Math.max(0, s.totalCents - items + discountCents + splitOffCents - combinedCents);
   } else {
     const t = input.storedTableCents ?? null;
     if (t === null) return null;
@@ -122,7 +127,12 @@ export function sessionBill(s: SessionDTO, input: BillViewInput = {}): BillView 
     splitOffCents = s.splitOffCents;
   }
   return {
-    ...billTotals(tableCents, s.items, { discountCents, splitOffCents }),
+    ...billTotals(tableCents, s.items, {
+      discountCents,
+      splitOffCents,
+      combinedCents,
+      combinedGstCents: s.combined.reduce((sum, c) => sum + c.gstCents, 0),
+    }),
     discount: s.discount,
     estimate: live,
   };
@@ -225,12 +235,14 @@ const TABLE_ONLY: ReadonlySet<SessionAction> = new Set([
   "release_table",
   "edit_times",
 ]);
-const NOT_ON_PART: ReadonlySet<SessionAction> = new Set(["add_item", "remove_item", "set_discount", "remove_discount", "split"]);
+const NOT_ON_PART: ReadonlySet<SessionAction> = new Set(["add_item", "remove_item", "set_discount", "remove_discount", "split", "combine"]);
 
 /**
  * `can` from the state machine, narrowed by the kind of bill: a counter sale or a part has no
  * timer (no pause, stop, transfer, edit times); a part takes no items, discount or split; only a
  * part can be merged back; only a counter sale can be discarded; only table and counter bills split.
+ * "combine" asks whether the bill can take another one on, so a part can't (it can still be put on
+ * another bill itself).
  */
 export function billCan(s: Pick<SessionDTO, "status" | "kind">, action: SessionAction): boolean {
   if (!can(s.status, action)) return false;
@@ -280,13 +292,18 @@ export function billTitle(s: Pick<SessionDTO, "kind" | "label" | "intervals" | "
 
 /**
  * true when a stopped table can go back to running ("Keep playing"): a table's own bill, still on
- * its table, not split, and with nothing on the Terminal. The server checks the same things.
+ * its table, not split, with no other bills on it, and nothing on the Terminal. The server checks
+ * the same things.
  */
-export function canContinue(s: Pick<SessionDTO, "status" | "kind" | "currentTableId" | "parts" | "splitOffCents" | "checkout">): boolean {
-  return billCan(s, "continue") && s.currentTableId !== null && !hasParts(s) && !isCheckoutLive(s.checkout?.status);
+export function canContinue(
+  s: Pick<SessionDTO, "status" | "kind" | "currentTableId" | "parts" | "splitOffCents" | "checkout" | "combined">,
+): boolean {
+  return (
+    billCan(s, "continue") && s.currentTableId !== null && !hasParts(s) && s.combined.length === 0 && !isCheckoutLive(s.checkout?.status)
+  );
 }
 
-/** true for a counter sale that has nothing on it and no card or cash started: safe to throw away. */
+/** true for a counter sale that has nothing on it (and no bills on it) and no card or cash started: safe to throw away. */
 export function isEmptyCounterSale(s: SessionDTO): boolean {
-  return s.kind === "counter" && s.status === "awaiting_payment" && s.itemsCents === 0 && s.checkout === null;
+  return s.kind === "counter" && s.status === "awaiting_payment" && s.itemsCents === 0 && s.combined.length === 0 && s.checkout === null;
 }

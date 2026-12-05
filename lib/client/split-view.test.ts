@@ -102,6 +102,11 @@ describe("partStatus", () => {
     expect(partStatus(part({ status: "void" }))).toEqual({ label: "Void", tone: "muted" });
   });
 
+  it("a share put on another bill says so", () => {
+    expect(partStatus(part({ status: "combined" }))).toEqual({ label: "On another bill", tone: "muted" });
+    expect(partIsOpen(part({ status: "combined" }))).toBe(false);
+  });
+
   it("unpaid reads Unpaid, or On the Terminal when a card request is live", () => {
     expect(partStatus(part()).label).toBe("Unpaid");
     expect(partStatus(part({ onTerminal: true })).label).toBe("On the Terminal");

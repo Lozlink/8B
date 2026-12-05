@@ -4,6 +4,7 @@ import type {
   AuditEntryDTO,
   BillKind,
   CheckoutDTO,
+  CombinedBillDTO,
   DayCloseTotals,
   DiscountDTO,
   FloorDTO,
@@ -22,6 +23,7 @@ import type {
   SummarySessionRow,
   TableDTO,
 } from "@/lib/domain/types";
+import { billTotals } from "@/lib/domain/bill";
 import { price, type RateSnapshot } from "@/lib/pricing";
 import { businessWindow, currentBusinessDate, formatYMD, ymdFromText, type LocalYMD } from "@/lib/domain/business-day";
 import { hasMoved, totalsOf } from "@/lib/domain/day-close";
@@ -183,6 +185,49 @@ interface PartRow {
   on_terminal: boolean;
 }
 
+/** A bill that was put on another one, as listed on the bill it is on. */
+interface CombinedRow {
+  id: string;
+  combined_into: string;
+  kind: BillKind;
+  customer_name: string | null;
+  total_cents: number | null;
+  items_cents: number;
+  /** The part of `items_cents` that carries GST. */
+  taxed_items_cents: number;
+  discount_cents: number;
+  split_off_cents: number;
+  billed_minutes: number | null;
+  label: string;
+}
+
+/**
+ * One line for a bill that was put on another: what it brought, and the GST inside that, worked
+ * out the way that bill works out its own (`billTotals`). Its table time is whatever its total
+ * leaves once its items, discount and split are put back; it has nothing combined on it itself.
+ */
+function combinedDTO(c: CombinedRow): CombinedBillDTO {
+  const amountCents = c.total_cents ?? 0;
+  const tableCents = Math.max(0, amountCents + c.discount_cents + c.split_off_cents - c.items_cents);
+  const own = billTotals(
+    tableCents,
+    [
+      { unitCents: c.taxed_items_cents, quantity: 1, taxed: true },
+      { unitCents: c.items_cents - c.taxed_items_cents, quantity: 1, taxed: false },
+    ],
+    { discountCents: c.discount_cents, splitOffCents: c.split_off_cents },
+  );
+  return {
+    id: c.id,
+    kind: c.kind,
+    label: c.label || "Table",
+    customerName: c.customer_name,
+    amountCents,
+    gstCents: own.gstCents,
+    billedMinutes: c.billed_minutes ?? 0,
+  };
+}
+
 /** The label of a bill, from what is already loaded for it. Same rule as `billLabelSql`. */
 function labelOf(kind: BillKind, intervals: readonly IntervalDTO[], items: readonly SessionItemDTO[]): string {
   if (kind === "counter") return COUNTER_LABEL;
@@ -232,6 +277,38 @@ async function loadSessions(q: Db, where: postgres.Fragment): Promise<SessionDTO
           order by p.opened_at, p.created_at, p.id`
       : Promise.resolve([] as PartRow[]),
   ]);
+
+  // Combined bills, both ways round: the bills put on these ones, and the bill each of these is on.
+  // A bill only ever points at another while it waits on it, once it is paid by it, or when it
+  // was written off with it, so every bill that points here is listed.
+  // No query unless a bill here has been combined (most fetches have none).
+  const targetIds = rows.filter((r) => r.combined_cents > 0).map((r) => r.id);
+  const ontoIds = [...new Set(rows.map((r) => r.combined_into).filter((x): x is string => !!x))];
+  const [combinedRows, ontoRows] = await Promise.all([
+    targetIds.length
+      ? q<CombinedRow[]>`
+          select s.id, s.combined_into, s.kind, s.customer_name, s.total_cents, s.items_cents, s.discount_cents,
+                 s.split_off_cents, s.billed_minutes,
+                 (select coalesce(sum(ti.unit_cents * ti.quantity), 0)::int from public.session_items ti
+                  where ti.session_id = s.id and ti.removed_at is null and ti.taxed) as taxed_items_cents,
+                 ${billLabelSql(q)} as label
+          from public.sessions s
+          where s.combined_into = any(${targetIds}::uuid[])
+          order by s.opened_at, s.created_at, s.id`
+      : Promise.resolve([] as CombinedRow[]),
+    ontoIds.length
+      ? q<{ id: string; customer_name: string | null; label: string }[]>`
+          select s.id, s.customer_name, ${billLabelSql(q)} as label
+          from public.sessions s where s.id = any(${ontoIds}::uuid[])`
+      : Promise.resolve([] as { id: string; customer_name: string | null; label: string }[]),
+  ]);
+  const combinedByTarget = new Map<string, CombinedBillDTO[]>();
+  for (const c of combinedRows) {
+    const list = combinedByTarget.get(c.combined_into) ?? [];
+    list.push(combinedDTO(c));
+    combinedByTarget.set(c.combined_into, list);
+  }
+  const ontoById = new Map(ontoRows.map((o) => [o.id, { id: o.id, label: o.label || "Table", customerName: o.customer_name }]));
 
   // What has been refunded on each paid bill, what still can be, and whether its receipt can be
   // printed. No query at all unless one of the bills is paid (the floor and the Unpaid list never are).
@@ -294,6 +371,9 @@ async function loadSessions(q: Db, where: postgres.Fragment): Promise<SessionDTO
     splitOfId: r.split_of,
     splitOffCents: r.split_off_cents,
     parts: partsByParent.get(r.id) ?? [],
+    combinedInto: r.combined_into ? (ontoById.get(r.combined_into) ?? null) : null,
+    combinedCents: r.combined_cents,
+    combined: combinedByTarget.get(r.id) ?? [],
     // refundedCents, refundable, canPrintReceipt: all zero / null / false unless the bill is paid.
     ...(refundFacts.get(r.id) ?? NO_REFUND_FACTS),
     itemsCents: r.items_cents,
@@ -531,21 +611,26 @@ export interface BilledRow {
 /**
  * What was billed on the bills closed in [from, to): the figures behind `SummaryDTO.sessions`.
  * The rules are spelled out where the daily summary calls this.
+ *
+ * A bill counts for what is its own: `total_cents` less `combined_cents`, the money other bills
+ * brought when they were put on it. Each of those bills is counted here in its own right, for its
+ * own total and on its own business day (it is "combined" or "paid", never void), so putting bills
+ * together moves nothing between two bills' figures or two days'.
  */
 export function billedTotals(q: Db, from: Date, to: Date): Promise<BilledRow[]> {
   return q<BilledRow[]>`
       select count(*) filter (where b.kind <> 'part')::int as count,
              coalesce(sum(b.billed_minutes) filter (where b.kind <> 'part'), 0)::int as minutes,
-             coalesce(sum(b.total_cents) filter (where not b.written_off), 0)::int as cents,
+             coalesce(sum(b.total_cents - b.combined_cents) filter (where not b.written_off), 0)::int as cents,
              coalesce(sum(b.items_cents) filter (where b.kind <> 'part'), 0)::int as items_cents,
              coalesce(sum(b.discount_cents) filter (where b.kind <> 'part'), 0)::int as discount_cents,
              coalesce(sum(b.total_cents) filter (where b.written_off), 0)::int as written_off_cents
       from (
-        select s.kind, false as written_off, s.billed_minutes, s.total_cents, s.items_cents, s.discount_cents
+        select s.kind, false as written_off, s.billed_minutes, s.total_cents, s.items_cents, s.discount_cents, s.combined_cents
         from public.sessions s
         where s.split_of is null and s.status <> 'void' and s.closed_at >= ${from} and s.closed_at < ${to}
         union all
-        select s.kind, (s.status = 'void') as written_off, s.billed_minutes, s.total_cents, s.items_cents, s.discount_cents
+        select s.kind, (s.status = 'void') as written_off, s.billed_minutes, s.total_cents, s.items_cents, s.discount_cents, s.combined_cents
         from public.sessions p join public.sessions s on s.split_of = p.id
         where p.closed_at >= ${from} and p.closed_at < ${to}
           and (s.status <> 'void' or (not s.merged and p.status <> 'void'))
@@ -592,6 +677,9 @@ export async function getSummary(dateParam: string | null): Promise<SummaryDTO> 
         and s.kind <> 'part' and s.status <> 'void' and s.closed_at >= ${from} and s.closed_at < ${to}
       group by i.product_id, case when i.product_id is null then lower(btrim(i.name)) end
       order by cents desc, name, i.product_id`,
+    // Payments taken in the window. A bill that was paid on another bill (`combined_into`) took no
+    // payment of its own: the money, and the payment a manager would reverse or refund, are on the
+    // bill it was put on, which is listed here for the whole amount.
     q<
       (SummaryRow &
         CashJoin & {
@@ -606,7 +694,7 @@ export async function getSummary(dateParam: string | null): Promise<SummaryDTO> 
              s.settled_method, s.settled_via, s.settled_at, s.settled_cents, sb.name as settled_by_name, ${cashColumnsSql(q)}, ${tableNamesSql}
       from public.sessions s left join public.staff sb on sb.id = s.settled_by
       ${cashJoinSql(q)}
-      where s.status = 'paid' and s.settled_at >= ${from} and s.settled_at < ${to}
+      where s.status = 'paid' and s.settled_at >= ${from} and s.settled_at < ${to} and s.combined_into is null
       order by s.settled_at, s.id`,
     // Every bill still to be paid, parts included, each for what is owed on it.
     q<SummaryRow[]>`

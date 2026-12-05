@@ -13,7 +13,17 @@ import { db, PG, pgCode, pgConstraint, withTx, type Db } from "./db";
 import { posCashConfig, type PosCashConfig } from "./env";
 import { AppError, conflict, notFound } from "./errors";
 import { getCheckouts, getSettings, lockSession } from "./repo";
-import { billChanged, cancelLiveCheckouts, markPaid, mustLock, repriceBill, sessionNote, totalHasMoved, type BillChanged } from "./sessions";
+import {
+  billChanged,
+  cancelLiveCheckouts,
+  markPaid,
+  mustLock,
+  repriceBill,
+  sessionNote,
+  settleCombined,
+  totalHasMoved,
+  type BillChanged,
+} from "./sessions";
 import { loyaltyOnPaid, paidLoyalty } from "./loyalty";
 import { adoptPosPayment, insertPosCashRecord, linkedPayments, PAYMENT_UNIQUE_INDEX } from "./square-cash";
 import { squareStatus } from "./square-errors";
@@ -376,6 +386,13 @@ async function settleOnce(input: SettleInput, lostRace: boolean): Promise<Settle
       });
       // The member's visit, or the reward on the bill. Never stops the payment (see loyalty.ts).
       await loyaltyOnPaid(tx, s, now);
+      // The bills that were put on this one are paid with it.
+      await settleCombined(
+        tx,
+        s,
+        { method: "cash", via: "square_api", by: who.staffId, at: now },
+        { actorStaffId: who.staffId, deviceLabel: who.deviceLabel },
+      );
       if (cashDueCents(billCents) !== amountCents) {
         // The bill changed after it was handed over. The cash is in, so it is settled, but for a
         // different amount: same treatment as a card payment for an older total.

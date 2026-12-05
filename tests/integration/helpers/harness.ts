@@ -48,6 +48,9 @@ export const DRAWER_SQL = read("20261201000100_drawer.sql");
 export const TV_PLAYER_SQL = read("20261201000200_tv_player.sql");
 export const SONG_REQUESTS_SQL = read("20261202000000_song_requests.sql");
 export const LOYALTY_COMPS_SQL = read("20261205000000_loyalty_and_comps.sql");
+export const SONG_PHONES_SQL = read("20261206000000_song_phones_and_search_cache.sql");
+export const COMBINED_STATUS_SQL = read("20261206000100_combined_status.sql");
+export const COMBINE_BILLS_SQL = read("20261206000200_combine_bills.sql");
 
 /** What Supabase provides out of the box. There is deliberately no `realtime` schema. */
 export const PRELUDE_SQL = `
@@ -116,6 +119,10 @@ export async function bootHarness(): Promise<Harness> {
   await pg.exec(`begin;\n${TV_PLAYER_SQL}\ncommit;`);
   await pg.exec(`begin;\n${SONG_REQUESTS_SQL}\ncommit;`);
   await pg.exec(`begin;\n${LOYALTY_COMPS_SQL}\ncommit;`);
+  await pg.exec(`begin;\n${SONG_PHONES_SQL}\ncommit;`);
+  // Its own transaction: a new enum value can't be used in the transaction that adds it.
+  await pg.exec(`begin;\n${COMBINED_STATUS_SQL}\ncommit;`);
+  await pg.exec(`begin;\n${COMBINE_BILLS_SQL}\ncommit;`);
 
   const server = new PGLiteSocketServer({ db: pg, port: 0, host: "127.0.0.1" });
   await server.start();
@@ -179,7 +186,7 @@ export async function bootHarness(): Promise<Harness> {
         // Replica mode skips the no-delete triggers; this is test setup only.
         await pg.exec(`
           set session_replication_role = replica;
-          truncate public.public_searches, public.song_requests, public.tv_state, public.tv_queue, public.enquiries, public.audit_log, public.webhook_events, public.refunds, public.stock_moves, public.square_cash_records, public.terminal_checkouts,
+          truncate public.youtube_search_cache, public.public_searches, public.song_requests, public.tv_state, public.tv_queue, public.enquiries, public.audit_log, public.webhook_events, public.refunds, public.stock_moves, public.square_cash_records, public.terminal_checkouts,
             public.session_items, public.session_intervals, public.sessions, public.products, public.discounts, public.login_attempts, public.devices,
             public.rate_cards, public.tables, public.settings, public.staff restart identity cascade;
           update public.catalog_state set synced_at = null, table_hire_variation_id = null, last_error = null,

@@ -188,9 +188,12 @@ export function FloorView() {
 
       {overlay?.kind === "detail" ? (
         <SessionDetailSheet
+          // Keyed, so opening another bill from this one starts the sheet again.
+          key={overlay.sessionId}
           sessionId={overlay.sessionId}
           onClose={() => setOverlay(null)}
           onCharge={() => setOverlay({ kind: "charge", sessionId: overlay.sessionId })}
+          onOpen={(sessionId) => setOverlay({ kind: "detail", sessionId })}
         />
       ) : null}
 

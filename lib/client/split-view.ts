@@ -59,6 +59,8 @@ export function partStatus(part: PartDTO): { label: string; tone: PartTone } {
       return { label: "Paid", tone: "ok" };
     case "void":
       return { label: "Void", tone: "muted" };
+    case "combined":
+      return { label: "On another bill", tone: "muted" };
     case "awaiting_payment":
       return part.onTerminal ? { label: "On the Terminal", tone: "info" } : { label: "Unpaid", tone: "warn" };
     default:

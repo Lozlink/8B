@@ -47,6 +47,10 @@ describe("rewardsRow", () => {
     expect(rewardsRow(makeSession({ status: "void" }), settings).kind).toBe("hidden");
   });
 
+  it("is hidden on a bill that is on another bill", () => {
+    expect(rewardsRow(makeSession({ status: "combined" }), settings).kind).toBe("hidden");
+  });
+
   it("offers Add on a running, paused or stopped table with nobody on it", () => {
     for (const status of ["running", "paused", "awaiting_payment"] as const) {
       expect(rewardsRow(makeSession({ status }), settings)).toEqual({ kind: "empty" });

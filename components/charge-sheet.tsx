@@ -8,6 +8,7 @@ import { DiscountPanel } from "@/components/discount-panel";
 import { ItemsPanel } from "@/components/items-panel";
 import { RewardsRow } from "@/components/loyalty/rewards-row";
 import { BillDetailsSection } from "@/components/bill-details";
+import { CombineButton, CombinedIntoSection, CombinedPanel } from "@/components/combine-panel";
 import { NextBillButton, PartHeader, PartsPanel, SplitButton } from "@/components/split-panel";
 import { ReceiptButton } from "@/components/receipt-button";
 import { Badge, Button, Notice, Sheet, Spinner } from "@/components/ui";
@@ -24,6 +25,7 @@ import { formatCents } from "@/lib/pricing";
 import { billOf, billTitle, canContinue, discountBase, groupItems, isEmptyCounterSale, lineLabel } from "@/lib/client/bill-view";
 import { cashDueCents } from "@/lib/domain/bill";
 import { checkoutLabel } from "@/lib/client/session-view";
+import { combinedIntoLine } from "@/lib/client/combine-view";
 import { inSplit, nextUnpaidBill, type NextBill } from "@/lib/client/split-view";
 import { useParentBill } from "@/lib/client/use-parent-bill";
 import { useLoyaltyPaidToast } from "@/lib/client/use-loyalty-paid-toast";
@@ -438,6 +440,7 @@ function ChargeSheetBody({
             <>
               <PartHeader session={session} parent={parentBill} disabled={pending} onOpen={onOpenBill} />
               <PartsPanel session={session} disabled={pending || live} onOpen={onOpenBill} onChanged={load} />
+              <CombinedPanel session={session} disabled={pending || stale} onOpen={onOpenBill} onChanged={load} />
               <ItemsPanel session={session} reload={load} busy={pending} />
               <RewardsRow session={session} reload={load} busy={pending} />
               <DiscountPanel session={session} baseCents={bill ? discountBase(bill) : null} reload={load} busy={pending} />
@@ -455,6 +458,13 @@ function ChargeSheetBody({
                 extra={next ? <NextBillButton next={next} disabled={pending} onOpen={onOpenBill} /> : null}
               />
               <PartsPanel session={session} disabled={pending} onOpen={onOpenBill} onChanged={load} />
+            </>
+          ) : session && session.status === "combined" ? (
+            <>
+              <CombinedIntoSection session={session} disabled={pending || stale} onOpen={onOpenBill} onChanged={load} />
+              <Button size="lg" onClick={onClose}>
+                Close
+              </Button>
             </>
           ) : session && session.status === "void" ? (
             <>
@@ -561,7 +571,7 @@ function ChargeSheetBody({
               {floor && !floor.terminalPaired ? (
                 <Notice tone="warn">
                   No Terminal is paired.{" "}
-                  {bill && (bill.discountCents > 0 || bill.splitOffCents > 0 || session?.kind === "part")
+                  {bill && (bill.discountCents > 0 || bill.splitOffCents > 0 || bill.combinedCents > 0 || session?.kind === "part")
                     ? `Ring up ${formatCents(bill.totalCents)} in Square POS`
                     : session && session.items.length > 0
                       ? `Ring up ${(billOf(detail)?.tableCents ?? 0) > 0 ? "Table hire and " : ""}the items in Square POS`
@@ -582,6 +592,7 @@ function ChargeSheetBody({
                 {cashLabelCents !== null ? <span className="tabular-nums"> · {formatCents(cashLabelCents)}</span> : null}
               </Button>
               {session ? <SplitButton session={session} disabled={busy} onSplit={load} onBillChanged={setChangedNote} /> : null}
+              {session ? <CombineButton session={session} disabled={busy} onChanged={load} /> : null}
               {session && canContinue(session) ? (
                 <Button size="lg" disabled={busy} onClick={() => setContinuing(true)}>
                   Keep playing
@@ -655,7 +666,7 @@ function Total({ detail, cash }: { detail: SessionDetailDTO; cash: boolean }) {
   const lines = b && bill && b.totalCents === bill.tableCents ? b.lines : [];
   const groups = groupItems(s.items);
   const hasTable = s.kind === "table";
-  const adjusted = !!bill && (!!bill.discount || bill.splitOffCents > 0);
+  const adjusted = !!bill && (!!bill.discount || bill.splitOffCents > 0 || s.combined.length > 0);
   return (
     <section aria-label="Bill" className="rounded-2xl border border-line bg-bg p-4 text-center">
       {cash && bill ? (
@@ -700,7 +711,7 @@ function Total({ detail, cash }: { detail: SessionDetailDTO; cash: boolean }) {
               <span className="tabular-nums">{formatCents(g.cents)}</span>
             </li>
           ))}
-          {bill ? <AdjustmentRows bill={bill} rowClass="flex justify-between gap-3 py-2" /> : null}
+          {bill ? <AdjustmentRows bill={bill} combined={s.combined} rowClass="flex justify-between gap-3 py-2" /> : null}
         </ul>
       ) : null}
     </section>
@@ -767,12 +778,16 @@ function PaidPanel({
   const s = detail.session;
   // A bill with nothing left to pay (a discount covered it) is closed with no payment at all.
   const nothingPaid = s.settledCents === 0;
+  // A bill that was on another one was paid there: nothing was taken on it.
+  const paidElsewhere = combinedIntoLine(s);
   return (
     <section className="flex flex-col gap-3 text-center">
       <div>
         <Badge tone="paid">Paid</Badge>
       </div>
-      {nothingPaid ? (
+      {paidElsewhere ? (
+        <p className="break-words text-xl font-semibold">{paidElsewhere}</p>
+      ) : nothingPaid ? (
         <p className="text-xl font-semibold">
           Closed. Nothing to pay.
           {s.settledByName ? <span className="block text-base font-normal text-muted">{s.settledByName}</span> : null}
@@ -783,7 +798,7 @@ function PaidPanel({
           {s.settledByName ? ` · ${s.settledByName}` : ""}
         </p>
       )}
-      {!nothingPaid && s.settledMethod === "cash" && s.settledCents !== null ? (
+      {!paidElsewhere && !nothingPaid && s.settledMethod === "cash" && s.settledCents !== null ? (
         <p className="text-lg text-muted">
           Cash taken <span className="tabular-nums">{formatCents(s.settledCents)}</span>
         </p>

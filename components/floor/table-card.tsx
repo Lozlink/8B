@@ -4,7 +4,8 @@ import { Badge, Button, type Tone } from "@/components/ui";
 import { STATUS_LABEL } from "@/lib/domain/machine";
 import type { PricingConfigDTO, SessionDTO, TableDTO } from "@/lib/domain/types";
 import { formatClock } from "@/lib/format";
-import { adjustmentsSummary, billCan, itemCount, itemsLabel, sessionBill } from "@/lib/client/bill-view";
+import { billCan, itemCount, itemsLabel, sessionBill } from "@/lib/client/bill-view";
+import { summaryNote } from "@/lib/client/combine-view";
 import { checkoutLabel, estimate, movedFrom } from "@/lib/client/session-view";
 import { formatCents } from "@/lib/pricing";
 
@@ -54,7 +55,7 @@ export function TableCard({ table, session, pricing, nowMs, busy, actions }: Pro
     const est = estimate(session, pricing, nowMs);
     // Table time so far plus items, less the discount worked out on those same live figures.
     const bill = est ? sessionBill(session, { liveTableCents: est.totalCents }) : null;
-    const adjustments = bill ? adjustmentsSummary(bill) : null;
+    const adjustments = bill ? summaryNote(bill, session) : null;
     body = (
       <button
         type="button"
@@ -76,7 +77,7 @@ export function TableCard({ table, session, pricing, nowMs, busy, actions }: Pro
   } else {
     const sub = checkoutLabel(session);
     const bill = sessionBill(session);
-    const adjustments = bill ? adjustmentsSummary(bill) : null;
+    const adjustments = bill ? summaryNote(bill, session) : null;
     body = (
       <button
         type="button"
@@ -120,7 +121,7 @@ export function TableCard({ table, session, pricing, nowMs, busy, actions }: Pro
           <Button variant="accent" size="lg" full disabled={busy} onClick={() => actions.charge(session)}>
             Charge
           </Button>
-        ) : (
+        ) : status === "running" || status === "paused" ? (
           <div className="grid grid-cols-3 gap-2">
             {billCan(session, "pause") ? (
               <Button size="lg" className="px-1" disabled={busy} onClick={() => actions.pause(session)}>
@@ -138,7 +139,7 @@ export function TableCard({ table, session, pricing, nowMs, busy, actions }: Pro
               Stop
             </Button>
           </div>
-        )}
+        ) : null}
       </div>
     </article>
   );

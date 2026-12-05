@@ -26,8 +26,8 @@ import { COUNTER_LABEL, PART_FALLBACK_LABEL, type SessionRow } from "./repo";
  * those import it. What works on a bill (attach a member, use a reward) lives in loyalty-bills.ts.
  *
  * The hooks at the top are called from every place a bill becomes paid (sessions.ts markPaid and
- * applyWebhookCheckout, pos-cash.ts) and from reversePaid, inside the transaction that changes the
- * bill and with the bill's row locked.
+ * applyWebhookCheckout, pos-cash.ts, and settleCombined for the bills paid with it) and from
+ * reversePaid, inside the transaction that changes the bill and with the bill's row locked.
  */
 
 // ---------------------------------------------------------------------------
@@ -227,7 +227,7 @@ interface MemberFactsRow {
   name: string;
   phone: string | null;
   balance: number;
-  /** Unpaid bills carrying this member's reward. */
+  /** Unpaid bills carrying this member's reward, including one waiting on another bill it was put on. */
   held: number;
   counted_today: boolean;
 }
@@ -238,7 +238,7 @@ const factsColumns = (q: Db, businessDate: string) => q`
   coalesce((select sum(e.delta) from public.loyalty_events e where e.member_id = m.id), 0)::int as balance,
   (select count(*) from public.sessions s
    where s.loyalty_member_id = m.id and s.loyalty_reward
-     and s.status in ('running', 'paused', 'awaiting_payment'))::int as held,
+     and s.status in ('running', 'paused', 'awaiting_payment', 'combined'))::int as held,
   exists (
     select 1 from public.loyalty_events v
     where v.member_id = m.id and v.kind = 'visit' and v.business_date = ${businessDate}::date

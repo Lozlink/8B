@@ -2,7 +2,6 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vites
 import { bootHarness, type Harness } from "./helpers/harness";
 import { AppError } from "@/lib/server/errors";
 import {
-  clearTvSearchCacheForTests,
   getPlayer,
   getTv,
   playerCommand,
@@ -69,7 +68,6 @@ beforeEach(async () => {
   yt.playlists.set(LIST, { title: "House Mix", channel: "Venue" });
   yt.playlists.set(LIST2, { title: "Late Night", channel: "Venue" });
   setYoutubeGatewayForTests(yt);
-  clearTvSearchCacheForTests();
   delete process.env.YOUTUBE_API_KEY;
   await tvCommand(on(tv), { op: "claim-player" });
 });
@@ -379,7 +377,7 @@ describe("search", () => {
     expect((await getTv()).searchEnabled).toBe(false);
   });
 
-  it("answers a repeat search from memory and refuses one letter", async () => {
+  it("answers a repeat search from the database and refuses one letter", async () => {
     process.env.YOUTUBE_API_KEY = "test-key";
     vi.spyOn(console, "error").mockImplementation(() => undefined);
     yt.results = [{ videoId: A, title: "Track A", channel: "Chan A", durationS: 200 }];

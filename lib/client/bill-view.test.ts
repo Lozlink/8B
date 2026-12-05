@@ -8,6 +8,7 @@ import {
   billName,
   billTitle,
   billOf,
+  canContinue,
   discountRowLabel,
   discountWhat,
   groupItems,
@@ -398,5 +399,60 @@ describe("discountLockedReason", () => {
     const text = "A share of this bill has already been paid or written off, so its discount can't be changed.";
     expect(discountLockedReason(makeSession({ splitOffCents: 1000, parts: [part("awaiting_payment"), part("paid")] }))).toBe(text);
     expect(discountLockedReason(makeSession({ splitOffCents: 1000, parts: [part("void")] }))).toBe(text);
+  });
+});
+
+describe("bills put on a bill", () => {
+  const entry = (id: string, amountCents: number, gstCents: number) => ({
+    id,
+    kind: "table" as const,
+    label: "Table 5",
+    customerName: null,
+    amountCents,
+    gstCents,
+    billedMinutes: 30,
+  });
+
+  it("table time is what is left once the bills on it are taken out, so the lines add up to the total", () => {
+    // Own table time 2000 + items 500 − discount 250 + Table 5's 1800 = 4050.
+    const s = makeSession({
+      totalCents: 4050,
+      itemsCents: 500,
+      items: [makeItem()],
+      discount: { ...tenPercent, cents: 250 },
+      combinedCents: 1800,
+      combined: [entry("x1", 1800, 164)],
+    });
+    const b = sessionBill(s)!;
+    expect(b).toMatchObject({ tableCents: 2000, itemsCents: 500, discountCents: 250, combinedCents: 1800, totalCents: 4050 });
+    expect(b.tableCents + b.itemsCents - b.discountCents + b.combinedCents - b.splitOffCents).toBe(b.totalCents);
+  });
+
+  it("only a table or counter bill can take another, never a share", () => {
+    expect(billCan(makeSession(), "combine")).toBe(true);
+    expect(billCan(makeSession({ kind: "counter" }), "combine")).toBe(true);
+    expect(billCan(makeSession({ kind: "part" }), "combine")).toBe(false);
+    expect(billCan(makeSession({ status: "combined" }), "combine")).toBe(false);
+    expect(billCan(makeSession({ status: "running" }), "combine")).toBe(false);
+  });
+
+  it("a bill on another bill can only be taken back off", () => {
+    const on = makeSession({ status: "combined" });
+    expect(billCan(on, "uncombine")).toBe(true);
+    for (const a of ["add_item", "set_discount", "split", "set_details", "charge_card", "mark_paid", "void", "continue"] as const) {
+      expect(billCan(on, a), a).toBe(false);
+    }
+    expect(billCan(makeSession(), "uncombine")).toBe(false);
+  });
+
+  it("Keep playing is not offered while other bills are on it", () => {
+    expect(canContinue(makeSession())).toBe(true);
+    expect(canContinue(makeSession({ combined: [entry("x1", 1800, 164)] }))).toBe(false);
+  });
+
+  it("a counter sale with a bill on it is not empty", () => {
+    const empty = makeSession({ kind: "counter", currentTableId: null, itemsCents: 0 });
+    expect(isEmptyCounterSale(empty)).toBe(true);
+    expect(isEmptyCounterSale({ ...empty, combined: [entry("x1", 1800, 164)] })).toBe(false);
   });
 });

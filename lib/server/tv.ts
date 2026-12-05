@@ -1,4 +1,5 @@
 import "server-only";
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { PublicMusicDTO, TvDTO, TvItemStatus, TvMode, TvPlayerDTO, TvQueueItemDTO, TvTrackDTO } from "@/lib/domain/types";
 import { isMixId, isPlaylistId, parseYoutubeLink } from "@/lib/domain/youtube";
@@ -39,16 +40,23 @@ const RECENT = 10;
 const UP_NEXT = 3;
 /** A playhead reported longer ago than this isn't worth resuming from. */
 const RESUME_WINDOW_S = 600;
-const SEARCH_TTL_MS = 15 * 60_000;
-const SEARCH_CACHE_MAX = 100;
+/**
+ * How long a search is remembered (public.youtube_search_cache). A week is long enough that the
+ * regular requests of a week cost one search; YouTube's API terms allow keeping results for up to
+ * 30 days.
+ */
+const SEARCH_TTL = "7 days";
 /** A customer's request still waiting after this long has dropped off the staff list. */
 export const REQUEST_LAPSE_MIN = 180;
 /**
  * Customers' share of YouTube searches: the Data API allows about 100 a day in all, and staff
- * need the rest. Each phone also gets a handful every ten minutes. Answers from the cache are free.
+ * need the rest. Each phone also gets a handful every ten minutes. Phones on the venue Wi-Fi share
+ * an address, so the address gets a higher ceiling of its own; that is also what catches a phone
+ * that throws its cookie away. Answers from the cache are free.
  */
 const CUSTOMER_SEARCHES_PER_DAY = 50;
 const CUSTOMER_SEARCHES_PER_PHONE = { minutes: 10, max: 8 } as const;
+const CUSTOMER_SEARCHES_PER_ADDRESS = { minutes: 10, max: 24 } as const;
 
 // ---------------------------------------------------------------------------
 // Requests
@@ -661,28 +669,76 @@ async function heartbeat(device: PlayerDevice, cmd: Extract<PlayerCommand, { op:
 // Search
 // ---------------------------------------------------------------------------
 
-const searchCache = new Map<string, { at: number; results: TvTrackDTO[] }>();
-
 const searchUnavailable = () =>
   new AppError(503, "search_unavailable", "Search isn't available right now. Paste a YouTube link instead.");
 
+function isTrack(v: unknown): v is TvTrackDTO {
+  if (typeof v !== "object" || v === null) return false;
+  const t = v as Record<string, unknown>;
+  return (
+    typeof t.videoId === "string" &&
+    typeof t.title === "string" &&
+    (t.channel === null || typeof t.channel === "string") &&
+    (t.durationS === null || typeof t.durationS === "number")
+  );
+}
+
+/** What is remembered for a search made in the last SEARCH_TTL, or null. */
+async function cachedSearch(cacheKey: string): Promise<TvTrackDTO[] | null> {
+  const [row] = await db()<{ results: unknown }[]>`
+    select results from public.youtube_search_cache
+    where key = ${cacheKey} and fetched_at > now() - ${SEARCH_TTL}::interval`;
+  if (!row || !Array.isArray(row.results)) return null;
+  const tracks = row.results.filter(isTrack).map((t) => ({
+    videoId: t.videoId,
+    title: t.title,
+    channel: t.channel,
+    durationS: t.durationS,
+  }));
+  // Nothing usable in the row is the same as no row: ask YouTube.
+  return tracks.length > 0 ? tracks : null;
+}
+
 /**
- * Embeddable videos for `q`. The same search within 15 minutes is answered from memory, for staff
- * and customers alike. `customer`: the search came from a QR page, so it spends the customers'
- * share (`source` is the phone's keyed address hash, see `customerSource`).
+ * Remembers an answer and empties every expired row. Best effort: YouTube has already answered.
+ * An answer with nothing in it isn't kept: a week of "no results" for something YouTube may find
+ * tomorrow would be worse than asking again.
  */
-export async function searchTv(raw: string, customer?: { source: string }): Promise<TvTrackDTO[]> {
+async function rememberSearch(cacheKey: string, results: TvTrackDTO[]): Promise<void> {
+  if (results.length === 0) return;
+  try {
+    await db()`
+      insert into public.youtube_search_cache (key, results, fetched_at)
+      values (${cacheKey}, ${JSON.stringify(results)}::text::jsonb, now())
+      on conflict (key) do update set results = excluded.results, fetched_at = now()`;
+    // The app can't delete rows, so an expired one is emptied instead. It is never served: its
+    // fetched_at is old.
+    await db()`
+      update public.youtube_search_cache set results = '[]'::jsonb
+      where fetched_at < now() - ${SEARCH_TTL}::interval and results <> '[]'::jsonb`;
+  } catch (e) {
+    console.warn("[youtube] couldn't keep a search answer:", e instanceof Error ? e.message : e);
+  }
+}
+
+/**
+ * Embeddable videos for `q`. A search made in the last 7 days is answered from the database, for
+ * staff and customers alike, and spends nothing (the words themselves aren't stored, only a hash).
+ * `customer`: the search came from a QR page, so it spends the customers' share. `phone` and
+ * `source` are the keyed hashes from `customerPhone` and `customerSource`.
+ */
+export async function searchTv(raw: string, customer?: { phone: string; source: string }): Promise<TvTrackDTO[]> {
   const key = youtubeApiKey();
   if (!key) {
     throw customer ? searchUnavailable() : new AppError(503, "youtube_not_configured", "Search isn't set up. Paste links from the YouTube app instead.");
   }
   const q = clean(raw, 100);
   if (!q || q.length < 2) throw badRequest("Type at least two letters to search.");
-  const cacheKey = q.toLowerCase();
-  const hit = searchCache.get(cacheKey);
-  if (hit && Date.now() - hit.at < SEARCH_TTL_MS) return hit.results;
+  const cacheKey = createHash("sha256").update(q.toLowerCase()).digest("hex");
+  const hit = await cachedSearch(cacheKey);
+  if (hit) return hit;
 
-  if (customer) await spendCustomerSearch(customer.source);
+  if (customer) await spendCustomerSearch(customer);
   let results: TvTrackDTO[];
   try {
     results = await youtube().search(q, key);
@@ -691,33 +747,31 @@ export async function searchTv(raw: string, customer?: { source: string }): Prom
     if (customer && e instanceof AppError && e.status === 503) throw searchUnavailable();
     throw e;
   }
-  searchCache.delete(cacheKey);
-  searchCache.set(cacheKey, { at: Date.now(), results });
-  while (searchCache.size > SEARCH_CACHE_MAX) {
-    const oldest = searchCache.keys().next().value;
-    if (oldest === undefined) break;
-    searchCache.delete(oldest);
-  }
+  await rememberSearch(cacheKey, results);
   return results;
 }
 
-/** Counts a customer search against the phone's and the day's share, or refuses it. */
-async function spendCustomerSearch(source: string): Promise<void> {
+/** Counts a customer search against the phone's, the address's and the day's share, or refuses it. */
+async function spendCustomerSearch(who: { phone: string; source: string }): Promise<void> {
   const outcome = await withTx(async (tx) => {
     // One at a time, so a burst can't all pass the count before any is recorded.
     await tx`select pg_advisory_xact_lock(hashtext(${"public-search"}))`;
-    const [n] = await tx<{ day: number; phone: number }[]>`
+    const [n] = await tx<{ day: number; phone: number; address: number }[]>`
       select count(*)::int as day,
         count(*) filter (
-          where source_hash = ${source} and at > now() - make_interval(mins => ${CUSTOMER_SEARCHES_PER_PHONE.minutes})
-        )::int as phone
+          where phone_hash = ${who.phone} and at > now() - make_interval(mins => ${CUSTOMER_SEARCHES_PER_PHONE.minutes})
+        )::int as phone,
+        count(*) filter (
+          where source_hash = ${who.source} and at > now() - make_interval(mins => ${CUSTOMER_SEARCHES_PER_ADDRESS.minutes})
+        )::int as address
       from public.public_searches where at > now() - interval '24 hours'`;
-    if ((n?.phone ?? 0) >= CUSTOMER_SEARCHES_PER_PHONE.max) return "phone" as const;
+    if ((n?.phone ?? 0) >= CUSTOMER_SEARCHES_PER_PHONE.max) return "wait" as const;
+    if ((n?.address ?? 0) >= CUSTOMER_SEARCHES_PER_ADDRESS.max) return "wait" as const;
     if ((n?.day ?? 0) >= CUSTOMER_SEARCHES_PER_DAY) return "day" as const;
-    await tx`insert into public.public_searches (source_hash) values (${source})`;
+    await tx`insert into public.public_searches (source_hash, phone_hash) values (${who.source}, ${who.phone})`;
     return "ok" as const;
   });
-  if (outcome === "phone") throw tooMany("Too many searches. Try again in a few minutes.");
+  if (outcome === "wait") throw tooMany("Too many searches. Try again in a few minutes.");
   if (outcome === "day") throw searchUnavailable();
 }
 
@@ -746,9 +800,4 @@ export async function publicMusic(q: Db = db()): Promise<PublicMusicDTO> {
     nowPlaying:
       s.playing && s.now_video_id && s.now_title ? { videoId: s.now_video_id, title: s.now_title, channel: s.now_channel } : null,
   };
-}
-
-/** Tests only. */
-export function clearTvSearchCacheForTests(): void {
-  searchCache.clear();
 }

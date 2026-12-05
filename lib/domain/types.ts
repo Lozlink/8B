@@ -123,9 +123,28 @@ export interface PartDTO {
   amountCents: number;
   /** Who this share belongs to, if staff named it (the part's own `SessionDTO.customerName`). */
   customerName: string | null;
+  /** "combined": the share has been put on another bill and is paid there. */
   status: SessionStatus;
   /** true while a card request for this part is live on the Terminal. */
   onTerminal: boolean;
+}
+
+/**
+ * A bill that was put on another one ("combined"), as listed on the bill it is on. It keeps its
+ * own times, items and discount (open it by `id` to see them); here it is one line and one amount.
+ */
+export interface CombinedBillDTO {
+  id: string;
+  kind: BillKind;
+  /** What to call it: its tables ("Table 5"), "Counter sale", or "Table 3 · share". */
+  label: string;
+  customerName: string | null;
+  /** What it adds to the bill it is on: its own total. */
+  amountCents: number;
+  /** The GST inside `amountCents`. */
+  gstCents: number;
+  /** Table time billed on it. 0 for a counter sale or a share. */
+  billedMinutes: number;
 }
 
 /**
@@ -187,7 +206,9 @@ export interface SessionDTO {
   billedMinutes: number | null;
   /**
    * What is owed on THIS bill once the session is stopped:
-   * table time + itemsCents − discount.cents − splitOffCents. Null while running.
+   * table time + itemsCents − discount.cents − splitOffCents + combinedCents. Null while running.
+   * On a bill that is itself on another bill (`combinedInto`) it is still the bill's own amount:
+   * what it added to the other bill, where it is collected.
    */
   totalCents: number | null;
   discount: BillDiscountDTO | null;
@@ -197,6 +218,16 @@ export interface SessionDTO {
   splitOffCents: number;
   /** On a bill that was split: its parts, oldest first. Empty otherwise. */
   parts: PartDTO[];
+  /**
+   * Set when this bill has been put on another one: the bill it is on. While that bill is unpaid
+   * this one's status is "combined" and nothing can be done to it except `api.uncombine`; once that
+   * bill is paid this one is "paid" too (`settledCents` 0: the money is on the other bill).
+   */
+  combinedInto: { id: string; label: string; customerName: string | null } | null;
+  /** The total of `combined`: what the bills put on this one add to it. 0 when there are none. */
+  combinedCents: number;
+  /** Bills that were put on this one, oldest first (by when each was opened). Empty otherwise. */
+  combined: CombinedBillDTO[];
   /** Refunds on this bill that have not failed (pending + completed). */
   refundedCents: number;
   /**
