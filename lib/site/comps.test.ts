@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { PublicCompDTO, PublicCompMatchDTO, PublicCompSummaryDTO } from "@/lib/domain/types";
 import {
+  MAX_TIMEOUT_MS,
   REFRESH_BEFORE_START_MS,
   compDay,
   compDescription,
@@ -19,6 +20,7 @@ import {
   joinNames,
   localIso,
   matchesOnTables,
+  msUntilRefresh,
   ordinal,
   scriptJson,
   shouldRefresh,
@@ -288,6 +290,47 @@ describe("refreshing", () => {
 
   it("stops once it's finished", () => {
     expect(shouldRefresh(at("finished", -7_200_000))).toBe(false);
+  });
+});
+
+describe("how long until a page left open starts refreshing", () => {
+  const NOW_MS = Date.parse(NOW);
+  const comp = (status: PublicCompDTO["status"], startsInMs: number) => ({
+    status,
+    startsAt: new Date(NOW_MS + startsInMs).toISOString(),
+  });
+  const HOUR = 3_600_000;
+
+  it("waits until an hour before a comp that hasn't been drawn", () => {
+    // Opened at 5 pm for a 7 pm start: refreshing starts at 6 pm.
+    expect(msUntilRefresh(comp("scheduled", 2 * HOUR), NOW_MS)).toBe(HOUR);
+    expect(msUntilRefresh(comp("scheduled", REFRESH_BEFORE_START_MS + 1), NOW_MS)).toBe(1);
+  });
+
+  it("is now inside the hour before the start, and after it", () => {
+    expect(msUntilRefresh(comp("scheduled", REFRESH_BEFORE_START_MS), NOW_MS)).toBe(0);
+    expect(msUntilRefresh(comp("scheduled", 30 * 60_000), NOW_MS)).toBe(0);
+    expect(msUntilRefresh(comp("scheduled", -HOUR), NOW_MS)).toBe(0);
+  });
+
+  it("counts from the clock it's given, so a later check waits less", () => {
+    const c = comp("scheduled", 3 * HOUR);
+    expect(msUntilRefresh(c, NOW_MS)).toBe(2 * HOUR);
+    expect(msUntilRefresh(c, NOW_MS + 90 * 60_000)).toBe(30 * 60_000);
+    expect(msUntilRefresh(c, NOW_MS + 2 * HOUR)).toBe(0);
+  });
+
+  it("is now while running, and never once finished", () => {
+    expect(msUntilRefresh(comp("running", -HOUR), NOW_MS)).toBe(0);
+    expect(msUntilRefresh(comp("finished", -HOUR), NOW_MS)).toBeNull();
+  });
+
+  it("never asks setTimeout for more than it can hold", () => {
+    expect(msUntilRefresh(comp("scheduled", 60 * 24 * HOUR), NOW_MS)).toBe(MAX_TIMEOUT_MS);
+  });
+
+  it("refreshes rather than waits forever on a start time it can't read", () => {
+    expect(msUntilRefresh({ status: "scheduled", startsAt: "not a date" }, NOW_MS)).toBe(0);
   });
 });
 

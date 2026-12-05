@@ -5,7 +5,8 @@ import { ActionDialog } from "@/components/action-dialog";
 import { useToast } from "@/components/toast";
 import { Button } from "@/components/ui";
 import { api } from "@/lib/client/api";
-import { drawReadiness, feesUnpaidNames, listNames, unpaidNames } from "@/lib/client/comps-view";
+import { drawDialogApplies, drawReadiness, feesUnpaidNames, listNames, unpaidNames } from "@/lib/client/comps-view";
+import type { CompDTO } from "@/lib/domain/types";
 import { CompSection, type CompCtx } from "./shared";
 
 type Dialog = { kind: "unpaid"; names: string[] } | { kind: "redraw" } | { kind: "undo" } | null;
@@ -22,17 +23,34 @@ export function DrawSection({ ctx }: { ctx: CompCtx }) {
   const ready = drawReadiness(comp);
   const unpaid = unpaidNames(comp);
 
+  // Another iPad can draw, redraw or start a match while a confirm is open. One that no longer
+  // applies closes (and stays closed), rather than redrawing a bracket someone else just made.
+  if (dialog && !drawDialogApplies(dialog.kind, comp)) setDialog(null);
+
   if (drawn && !comp.canRedraw) return null;
 
-  const draw = async () => {
-    const r = await ctx.act("draw", () => api.compDraw(comp.id, false), (e) => {
+  /**
+   * The first draw. The comp is read again first: if another iPad has drawn it since this screen
+   * last looked, drawing now would be a redraw, so it shows that draw instead.
+   */
+  const firstDraw = async (allowUnpaid: boolean): Promise<CompDTO> => {
+    const now = await api.comp(comp.id);
+    if (now.matches.length > 0) {
+      toast.show("It's just been drawn on another iPad.", "info");
+      return now;
+    }
+    const r = await api.compDraw(comp.id, allowUnpaid);
+    toast.show("Drawn", "success");
+    return r;
+  };
+
+  const draw = () =>
+    ctx.act("draw", () => firstDraw(false), (e) => {
       const names = feesUnpaidNames(e);
       if (names === null) return false;
       setDialog({ kind: "unpaid", names });
       return true;
     });
-    if (r) toast.show("Drawn", "success");
-  };
 
   return (
     <CompSection id="comp-draw" title="Draw">
@@ -65,8 +83,7 @@ export function DrawSection({ ctx }: { ctx: CompCtx }) {
           submitLabel="Draw anyway"
           onClose={() => setDialog(null)}
           onSubmit={async () => {
-            ctx.accept(await api.compDraw(comp.id, true));
-            toast.show("Drawn", "success");
+            ctx.accept(await firstDraw(true));
           }}
         />
       ) : null}

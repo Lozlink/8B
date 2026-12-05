@@ -3,7 +3,7 @@
 import { useState } from "react";
 import { Button } from "@/components/ui";
 import { api } from "@/lib/client/api";
-import { freeHolds, onTableMatches, readyMatches, sideLabel } from "@/lib/client/comps-view";
+import { freeHolds, matchInDraw, onTableMatches, readyMatches, sideLabel } from "@/lib/client/comps-view";
 import type { CompMatchDTO } from "@/lib/domain/types";
 import { ResultDialog } from "./result-dialog";
 import { CompSection, SubHeading, type CompCtx } from "./shared";
@@ -20,7 +20,10 @@ export function resultMatch(m: CompMatchDTO) {
 export function BoardSection({ ctx }: { ctx: CompCtx }) {
   const { comp } = ctx;
   const [pickedId, setPickedId] = useState<string | null>(null);
+  // A copy of the match as it was when Enter result was tapped. It stays while that match is in the
+  // draw (if it has been played since, the server says so); a redraw or undone draw closes it.
   const [entering, setEntering] = useState<CompMatchDTO | null>(null);
+  if (entering && !matchInDraw(entering.id, comp)) setEntering(null);
 
   const onTable = onTableMatches(comp);
   const ready = readyMatches(comp);

@@ -18,6 +18,8 @@ export function PrizesSection({ ctx }: { ctx: CompCtx }) {
   const { comp, tz } = ctx;
   const [paying, setPaying] = useState(false);
   const canPay = (comp.status === "running" || comp.status === "finished") && playersIn(comp).length > 0;
+  // Called off (or the draw undone) on another iPad while the dialog was open: it closes.
+  if (paying && !canPay) setPaying(false);
 
   return (
     <CompSection

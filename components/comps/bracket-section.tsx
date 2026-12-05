@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { Button } from "@/components/ui";
-import { bracketSections, matchState, resultOf, scoreText, sideLabel } from "@/lib/client/comps-view";
+import { bracketSections, matchInDraw, matchState, resultOf, scoreText, sideLabel } from "@/lib/client/comps-view";
 import type { Side } from "@/lib/comps/types";
 import type { CompMatchDTO, CompSideDTO } from "@/lib/domain/types";
 import { resultMatch } from "./board-section";
@@ -16,7 +16,9 @@ import { CompSection, SubHeading, type CompCtx } from "./shared";
  */
 export function BracketSection({ ctx }: { ctx: CompCtx }) {
   const { comp } = ctx;
+  // The match as it was when Change result was tapped. A redraw, an undone draw or the comp ending closes it.
   const [changing, setChanging] = useState<CompMatchDTO | null>(null);
+  if (changing && !matchInDraw(changing.id, comp)) setChanging(null);
   const sections = bracketSections(comp);
   if (sections.length === 0) return null;
   const canChange = comp.status === "running";

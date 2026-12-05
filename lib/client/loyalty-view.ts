@@ -82,6 +82,33 @@ export function paidToastFromSession(
   });
 }
 
+/**
+ * A dialog the Rewards row opened, tied to the member who was on the bill then (null = nobody).
+ *   add     — put a member on the bill
+ *   remove  — take that member off
+ *   replace — put that member's reward on in place of `discountName`
+ */
+export type RewardsDialog =
+  | { kind: "add"; memberId: string | null }
+  | { kind: "remove"; memberId: string }
+  | { kind: "replace"; memberId: string; discountName: string };
+
+/**
+ * Whether a Rewards dialog still applies to the bill as it is now: the row is still shown, the same
+ * member (or nobody) is on the bill, and for Replace the reward is still ready. Another iPad
+ * changing the bill closes it rather than acting on someone else.
+ */
+export function rewardsDialogApplies(
+  d: RewardsDialog,
+  session: Pick<SessionDTO, "kind" | "status" | "loyalty">,
+  settings: Pick<LoyaltySettingsDTO, "on" | "rewardName"> | null | undefined,
+): boolean {
+  const view = rewardsRow(session, settings);
+  if (view.kind === "hidden") return false;
+  if ((session.loyalty?.member.id ?? null) !== d.memberId) return false;
+  return d.kind !== "replace" || (view.kind === "member" && view.ready !== null);
+}
+
 /** 409 `discount_present` on Use it: the name of the discount already on the bill. Null for any other error. */
 export function discountPresentName(e: unknown): string | null {
   if (!(e instanceof ApiError) || e.status !== 409 || e.code !== "discount_present") return null;

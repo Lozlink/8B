@@ -22,6 +22,8 @@ export interface CompCtx {
   accept: (dto: CompDTO) => void;
   /** Open a bill in the charge sheet. */
   openBill: (sessionId: string) => void;
+  /** Ask the server for the comp now (after a 409: someone else moved it on). */
+  refresh: () => Promise<void>;
 }
 
 export function CompSection({

@@ -77,7 +77,11 @@ export function BracketPart({ section, title, headingId }: { section: BracketSec
   }, [startRound]);
 
   // On a phone the strip would be as tall as its longest round, leaving a gap under a short later
-  // one. Once a swipe settles, it takes the height of the rounds in view instead.
+  // one. Once a swipe settles, it takes the height of the rounds in view instead. A refresh changes
+  // what's in the columns, which the ResizeObserver picks up; the effect itself only starts again if
+  // a round comes or goes (the reset final), so a refresh never clears the height and re-measures
+  // under someone reading further down.
+  const roundCount = section.rounds.length;
   useEffect(() => {
     const el = strip.current;
     if (!el) return;
@@ -116,7 +120,7 @@ export function BracketPart({ section, title, headingId }: { section: BracketSec
       resize.disconnect();
       el.style.height = "";
     };
-  }, [section]);
+  }, [roundCount]);
 
   return (
     <section id={sectionAnchor[section.bracket]} aria-labelledby={headingId} className="mt-14 scroll-mt-6">

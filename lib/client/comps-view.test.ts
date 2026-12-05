@@ -10,17 +10,20 @@ import {
   clampLoserFrames,
   compChanges,
   compFormFrom,
+  drawDialogApplies,
   drawReadiness,
   feeChip,
   feesUnpaidNames,
   freeHolds,
   holdableTables,
   listNames,
+  matchInDraw,
   matchLine,
   matchState,
   newCompForm,
   nextPrizePlace,
   ordinal,
+  playerDialogApplies,
   readyMatches,
   resultBody,
   resultOf,
@@ -389,5 +392,38 @@ describe("the set-up form", () => {
       entryFeeCents: 1500,
     });
     expect(edited.ok && compChanges(c, edited.input, true)).toEqual({ name: "New name", raceTo: 3 });
+  });
+});
+
+describe("whether an open confirm still applies", () => {
+  const drawn = comp({ status: "running", matches: [match({ status: "ready" })], canRedraw: true });
+
+  it("keeps 'Draw with fees unpaid?' only until someone draws", () => {
+    expect(drawDialogApplies("unpaid", comp())).toBe(true);
+    expect(drawDialogApplies("unpaid", drawn)).toBe(false);
+  });
+
+  it("keeps Redraw and Undo draw only while the draw can change", () => {
+    expect(drawDialogApplies("redraw", drawn)).toBe(true);
+    expect(drawDialogApplies("undo", drawn)).toBe(true);
+    expect(drawDialogApplies("redraw", { ...drawn, canRedraw: false })).toBe(false);
+    expect(drawDialogApplies("undo", comp())).toBe(false);
+    expect(drawDialogApplies("redraw", { ...drawn, status: "cancelled" })).toBe(false);
+  });
+
+  it("keeps Waive while the player still owes, and Withdraw while they're in", () => {
+    const c = comp({ players: [player("sam"), player("jo", { fee: "on_bill" }), player("ali", { withdrawn: true })] });
+    expect(playerDialogApplies("waive", "sam", c)).toBe(true);
+    expect(playerDialogApplies("waive", "jo", c)).toBe(false);
+    expect(playerDialogApplies("withdraw", "jo", c)).toBe(true);
+    expect(playerDialogApplies("withdraw", "ali", c)).toBe(false);
+    expect(playerDialogApplies("withdraw", "nobody", c)).toBe(false);
+    expect(playerDialogApplies("withdraw", "sam", { ...c, status: "finished" })).toBe(false);
+  });
+
+  it("keeps a result dialog while its match is in the draw that stands", () => {
+    expect(matchInDraw("W1-1", drawn)).toBe(true);
+    expect(matchInDraw("W1-1", { ...drawn, matches: [match({ id: "other" })] })).toBe(false);
+    expect(matchInDraw("W1-1", { ...drawn, status: "finished" })).toBe(false);
   });
 });

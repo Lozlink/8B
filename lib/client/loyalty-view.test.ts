@@ -12,6 +12,7 @@ import {
   memberLine,
   paidToastFromSession,
   phoneMaxDigits,
+  rewardsDialogApplies,
   rewardsRow,
   sameSettings,
   settingsForm,
@@ -193,5 +194,34 @@ describe("signedDelta", () => {
     expect(signedDelta(1)).toBe("+1");
     expect(signedDelta(-10)).toBe("−10");
     expect(signedDelta(0)).toBe("0");
+  });
+});
+
+describe("rewardsDialogApplies", () => {
+  const sam = makeSession({ loyalty: onBill() });
+  const jo = makeSession({ loyalty: onBill({}, { id: "m-jo", name: "Jo" }) });
+
+  it("keeps Add only while the bill still has nobody on it", () => {
+    expect(rewardsDialogApplies({ kind: "add", memberId: null }, makeSession(), settings)).toBe(true);
+    expect(rewardsDialogApplies({ kind: "add", memberId: null }, sam, settings)).toBe(false);
+  });
+
+  it("keeps Remove only for the member it was opened for", () => {
+    expect(rewardsDialogApplies({ kind: "remove", memberId: "m-1" }, sam, settings)).toBe(true);
+    expect(rewardsDialogApplies({ kind: "remove", memberId: "m-1" }, jo, settings)).toBe(false);
+    expect(rewardsDialogApplies({ kind: "remove", memberId: "m-1" }, makeSession(), settings)).toBe(false);
+  });
+
+  it("keeps Replace only while that member's reward is still ready", () => {
+    const ready = makeSession({ loyalty: onBill({}, { balance: 10, rewardsReady: 1 }) });
+    const d = { kind: "replace" as const, memberId: "m-1", discountName: "Staff" };
+    expect(rewardsDialogApplies(d, ready, settings)).toBe(true);
+    expect(rewardsDialogApplies(d, sam, settings)).toBe(false);
+    expect(rewardsDialogApplies(d, makeSession({ loyalty: onBill({ rewardOnBill: true }, { balance: 10 }) }), settings)).toBe(false);
+  });
+
+  it("closes everything once the row is gone (paid, or loyalty switched off)", () => {
+    expect(rewardsDialogApplies({ kind: "remove", memberId: "m-1" }, makeSession({ status: "paid", loyalty: onBill() }), settings)).toBe(false);
+    expect(rewardsDialogApplies({ kind: "add", memberId: null }, makeSession(), { ...settings, on: false })).toBe(false);
   });
 });

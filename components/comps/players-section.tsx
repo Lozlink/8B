@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import { ActionDialog } from "@/components/action-dialog";
 import { useToast } from "@/components/toast";
 import { Badge, Button, inputClass } from "@/components/ui";
@@ -12,16 +13,19 @@ import {
   checkPlayerName,
   feeChip,
   isOver,
+  listNames,
   ordinal,
+  playerDialogApplies,
   playersIn,
   unpaidNames,
 } from "@/lib/client/comps-view";
+import { authRedirect, errorMessage } from "@/lib/client/errors";
 import { useAction } from "@/lib/client/use-action";
 import type { CompPlayerDTO } from "@/lib/domain/types";
 import { formatCents } from "@/lib/pricing";
 import { CompSection, type CompCtx } from "./shared";
 
-type Dialog = { kind: "waive"; player: CompPlayerDTO } | { kind: "withdraw"; player: CompPlayerDTO } | null;
+type Dialog = { kind: "waive" | "withdraw"; player: CompPlayerDTO } | null;
 
 /**
  * Who's in: add by display name (before the draw), take entry fees on one counter sale, waive a fee
@@ -30,6 +34,7 @@ type Dialog = { kind: "waive"; player: CompPlayerDTO } | { kind: "withdraw"; pla
 export function PlayersSection({ ctx }: { ctx: CompCtx }) {
   const { comp } = ctx;
   const toast = useToast();
+  const router = useRouter();
   const { run, pending: taking } = useAction();
   const drawn = comp.matches.length > 0;
   const over = isOver(comp.status);
@@ -42,33 +47,81 @@ export function PlayersSection({ ctx }: { ctx: CompCtx }) {
   const [nameError, setNameError] = useState<string | null>(null);
   const [ticked, setTicked] = useState<ReadonlySet<string>>(new Set());
   const [dialog, setDialog] = useState<Dialog>(null);
+  // Names on their way to the server, in the order they were typed.
+  const queue = useRef<string[]>([]);
+  const sending = useRef(false);
+  const [waiting, setWaiting] = useState<readonly string[]>([]);
 
   const inList = playersIn(comp);
   const withdrawn = comp.players.filter((p) => p.withdrawn);
   const owing = unpaidNames(comp).length;
   const tickable = new Set(comp.players.filter(canTakeFee).map((p) => p.id));
-  // Only players whose fee can still be taken count, whatever was ticked before a refresh.
+  // Only players whose fee can still be taken stay ticked: one paid or charged on another iPad drops out.
   const chosen = [...ticked].filter((id) => tickable.has(id));
+  if (chosen.length !== ticked.size) setTicked(new Set(chosen));
+  // A Waive or Withdraw that no longer applies to its player (another iPad got there first) closes.
+  if (dialog && !playerDialogApplies(dialog.kind, dialog.player.id, comp)) setDialog(null);
   const check = checkPlayerName(name);
 
-  const add = async () => {
+  /**
+   * Sends the typed names one at a time. Adding waits on nothing else, so "Sam" then "Al" typed
+   * quickly both go; a name the server turns away goes back in the field with the reason.
+   */
+  const sendQueue = async () => {
+    if (sending.current) return;
+    sending.current = true;
+    const refused: string[] = [];
+    let why = "";
+    try {
+      while (queue.current.length > 0) {
+        const next = queue.current[0];
+        try {
+          ctx.accept(await api.compAddPlayer(comp.id, next));
+        } catch (e) {
+          const dest = authRedirect(e);
+          if (dest) {
+            queue.current = [];
+            router.replace(dest);
+            break;
+          }
+          refused.push(next);
+          why = errorMessage(e);
+          // Most likely the comp moved on (drawn on another iPad): show it as it is now.
+          void ctx.refresh();
+        }
+        queue.current.shift();
+        setWaiting([...queue.current]);
+      }
+    } finally {
+      sending.current = false;
+      setWaiting([...queue.current]);
+    }
+    if (refused.length > 0) {
+      setNameError(`${listNames(refused)} ${refused.length === 1 ? "wasn't" : "weren't"} added. ${why}`);
+      setName((cur) => (cur.trim() === "" ? refused[0] : cur));
+    }
+  };
+
+  const add = () => {
     if (!check.ok) return;
     setNameError(null);
-    const r = await ctx.act("add-player", () => api.compAddPlayer(comp.id, check.name), (e) => {
-      // A name that's already in, or too long: said under the field, where the name is.
-      if (!(e instanceof ApiError) || (e.status !== 400 && e.status !== 409)) return false;
-      setNameError(e.message);
-      return true;
-    });
-    if (!r) return;
+    queue.current.push(check.name);
+    setWaiting([...queue.current]);
     setName("");
     // Ready for the next name.
     nameRef.current?.focus();
+    void sendQueue();
   };
 
   const takeFees = async () => {
     if (chosen.length === 0) return;
-    const r = await run(() => api.compTakeFees(comp.id, chosen));
+    const r = await run(() => api.compTakeFees(comp.id, chosen), {
+      onError: (e) => {
+        // A fee already charged or paid on another iPad: show the comp as it is now (the error still shows).
+        if (e instanceof ApiError && e.status === 409) void ctx.refresh();
+        return false;
+      },
+    });
     if (!r) return;
     ctx.accept(r.comp);
     setTicked(new Set());
@@ -105,7 +158,7 @@ export function PlayersSection({ ctx }: { ctx: CompCtx }) {
           className="flex flex-col gap-1.5"
           onSubmit={(e) => {
             e.preventDefault();
-            void add();
+            add();
           }}
         >
           <label htmlFor="comp-player-name" className="text-sm font-semibold text-muted">
@@ -130,13 +183,18 @@ export function PlayersSection({ ctx }: { ctx: CompCtx }) {
                 setNameError(null);
               }}
             />
-            <Button type="submit" variant="primary" className="shrink-0" disabled={!check.ok || ctx.inFlight("add-player")}>
+            <Button type="submit" variant="primary" className="shrink-0" disabled={!check.ok}>
               Add
             </Button>
           </div>
           <p id="comp-player-hint" className="text-sm text-muted">
             Shown on the website: first name or nickname
           </p>
+          {waiting.length > 0 ? (
+            <p aria-live="polite" className="text-sm text-muted">
+              Adding {listNames(waiting)}…
+            </p>
+          ) : null}
           {nameError ?? (!check.ok && check.error) ? (
             <p role="alert" className="text-sm text-warn">
               {nameError ?? (!check.ok ? check.error : null)}
@@ -261,9 +319,13 @@ function PlayerRow({
       </div>
       {!p.withdrawn && !over ? (
         <div className="flex shrink-0 flex-wrap gap-2">
-          {onOpenBill ? <Button onClick={onOpenBill}>Open bill</Button> : null}
+          {onOpenBill ? (
+            <Button onClick={onOpenBill} aria-label={`Open ${p.name}'s bill`}>
+              Open bill
+            </Button>
+          ) : null}
           {showFee && canWaive(p) ? (
-            <Button variant="ghost" onClick={onWaive}>
+            <Button variant="ghost" onClick={onWaive} aria-label={`Waive ${p.name}'s fee`}>
               Waive
             </Button>
           ) : null}

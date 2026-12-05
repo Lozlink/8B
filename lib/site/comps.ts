@@ -262,11 +262,27 @@ export const REFRESH_MS = 20_000;
 /** A comp that hasn't been drawn yet starts refreshing this long before it's due, for the draw. */
 export const REFRESH_BEFORE_START_MS = 60 * 60_000;
 
-/** Running: yes. Not drawn yet: from an hour before the start. Finished: no. */
+/** The longest delay setTimeout can hold (2^31 − 1 ms, about 24.8 days); a longer one fires at once. */
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+
+/**
+ * How long until a comp's page should be refreshing, given the time now on the server's clock (ms):
+ *   0    — now: it's running, or it hasn't been drawn and starts within the hour (or already has)
+ *   null — never: it's finished
+ *   else — the wait until an hour before it starts, capped at MAX_TIMEOUT_MS (wait again after that)
+ */
+export function msUntilRefresh(comp: Pick<PublicCompDTO, "status" | "startsAt">, serverNowMs: number): number | null {
+  if (comp.status === "running") return 0;
+  if (comp.status !== "scheduled") return null;
+  const wait = Date.parse(comp.startsAt) - REFRESH_BEFORE_START_MS - serverNowMs;
+  // A start time that can't be read: refresh rather than wait forever.
+  if (!Number.isFinite(wait)) return 0;
+  return Math.min(MAX_TIMEOUT_MS, Math.max(0, wait));
+}
+
+/** Running: yes. Not drawn yet: from an hour before the start. Finished: no. As of the answer's own `serverNow`. */
 export function shouldRefresh(comp: Pick<PublicCompDTO, "status" | "startsAt" | "serverNow">): boolean {
-  if (comp.status === "running") return true;
-  if (comp.status !== "scheduled") return false;
-  return Date.parse(comp.startsAt) - Date.parse(comp.serverNow) <= REFRESH_BEFORE_START_MS;
+  return msUntilRefresh(comp, Date.parse(comp.serverNow)) === 0;
 }
 
 // ---------------------------------------------------------------------------

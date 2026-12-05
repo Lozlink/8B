@@ -15,7 +15,10 @@ export const linkButtonClass =
  * match on it (with Enter result) or that it's free for the next one.
  */
 export function CompTableCard({ table, hold }: { table: TableDTO; hold: FloorCompHoldDTO }) {
-  const [entering, setEntering] = useState(false);
+  // A copy of the match as it was when Enter result was tapped. The floor refreshing behind the
+  // dialog never swaps it for the next match on this table: a result for a match that has moved on
+  // gets the server's refusal instead.
+  const [entering, setEntering] = useState<NonNullable<FloorCompHoldDTO["match"]> | null>(null);
   const m = hold.match;
 
   return (
@@ -46,7 +49,7 @@ export function CompTableCard({ table, hold }: { table: TableDTO; hold: FloorCom
 
       <div className="mt-2 flex flex-col gap-2">
         {m ? (
-          <Button variant="primary" size="lg" full onClick={() => setEntering(true)}>
+          <Button variant="primary" size="lg" full onClick={() => setEntering(m)}>
             Enter result
           </Button>
         ) : null}
@@ -55,11 +58,11 @@ export function CompTableCard({ table, hold }: { table: TableDTO; hold: FloorCom
         </Link>
       </div>
 
-      {entering && m ? (
+      {entering ? (
         <ResultDialog
           compId={hold.compId}
-          match={{ id: m.id, roundName: m.roundName, aName: m.aName, bName: m.bName, raceTo: m.raceTo }}
-          onClose={() => setEntering(false)}
+          match={{ id: entering.id, roundName: entering.roundName, aName: entering.aName, bName: entering.bName, raceTo: entering.raceTo }}
+          onClose={() => setEntering(null)}
         />
       ) : null}
     </article>

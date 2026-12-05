@@ -65,6 +65,8 @@ export function LoyaltyMemberSheet({ memberId, tz, onClose, onChanged, onError }
   };
 
   const m = data?.member ?? null;
+  // Removed by another manager while a dialog was open: nothing more can be done to them.
+  if (dialog && m?.removed) setDialog(null);
 
   return (
     <Sheet title={m ? m.name : "Member"} onClose={onClose} size="lg">

@@ -282,6 +282,36 @@ export function canFinish(comp: Pick<CompDTO, "status" | "winnerName" | "matches
 }
 
 // ---------------------------------------------------------------------------
+// Whether an open confirm still applies. Another iPad can move the comp on while one is open:
+// a confirm that no longer applies closes instead of acting on something else.
+// ---------------------------------------------------------------------------
+
+export type DrawDialogKind = "unpaid" | "redraw" | "undo";
+
+/** "Draw with fees unpaid?" only before the draw; Redraw and Undo draw only while the draw can change. */
+export function drawDialogApplies(kind: DrawDialogKind, comp: Pick<CompDTO, "status" | "matches" | "canRedraw">): boolean {
+  if (isOver(comp.status)) return false;
+  const drawn = comp.matches.length > 0;
+  return kind === "unpaid" ? !drawn : drawn && comp.canRedraw;
+}
+
+/** Waive only while that player is in and owes the fee; Withdraw only while they're in. */
+export function playerDialogApplies(kind: "waive" | "withdraw", playerId: string, comp: Pick<CompDTO, "status" | "players">): boolean {
+  if (isOver(comp.status)) return false;
+  const p = comp.players.find((x) => x.id === playerId);
+  if (!p || p.withdrawn) return false;
+  return kind === "withdraw" || canWaive(p);
+}
+
+/**
+ * A result dialog stays with the match it was opened for while that match is still in the draw
+ * that stands (if it has moved on, the server says so). A redraw or undone draw closes it.
+ */
+export function matchInDraw(matchId: string, comp: Pick<CompDTO, "status" | "matches">): boolean {
+  return comp.status === "running" && comp.matches.some((m) => m.id === matchId);
+}
+
+// ---------------------------------------------------------------------------
 // Prizes
 // ---------------------------------------------------------------------------
 

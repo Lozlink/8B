@@ -83,7 +83,7 @@ export function CompView({ id }: { id: string }) {
     );
   }
 
-  const ctx: CompCtx = { comp, tz, act, inFlight, anyInFlight: running > 0, accept, openBill: setBillId };
+  const ctx: CompCtx = { comp, tz, act, inFlight, anyInFlight: running > 0, accept, openBill: setBillId, refresh };
   const drawn = comp.matches.length > 0;
   const over = isOver(comp.status);
 
@@ -129,6 +129,8 @@ function Header({ comp, tz, onSaved }: { comp: CompDTO; tz: string; onSaved: (dt
   const [editing, setEditing] = useState(false);
   const status = compStatus(comp.status);
   const over = isOver(comp.status);
+  // Finished or called off on another iPad while the edit was open: nothing can change now.
+  if (editing && over) setEditing(false);
   const races = `race to ${comp.raceTo}, final race to ${comp.finalRaceTo}`;
   return (
     <header className="flex flex-col gap-3">
@@ -165,6 +167,8 @@ function EndSection({ ctx }: { ctx: CompCtx }) {
   const toast = useToast();
   const [dialog, setDialog] = useState<"finish" | "cancel" | null>(null);
   const finishable = canFinish(comp);
+  // Finish only while it can be finished (a match put back on a table closes it).
+  if (dialog === "finish" && !finishable) setDialog(null);
   return (
     <div className="flex flex-col gap-3 border-t border-line pt-4">
       <div className="flex flex-wrap gap-3">

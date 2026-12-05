@@ -7,7 +7,7 @@ import { Button, Notice } from "@/components/ui";
 import { api } from "@/lib/client/api";
 import { discountLockedReason } from "@/lib/client/bill-view";
 import { useFloor } from "@/lib/client/floor-context";
-import { discountPresentName, rewardsRow } from "@/lib/client/loyalty-view";
+import { discountPresentName, rewardsDialogApplies, rewardsRow, type RewardsDialog } from "@/lib/client/loyalty-view";
 import { useAction } from "@/lib/client/use-action";
 import { isCheckoutLive } from "@/lib/domain/machine";
 import type { SessionDTO } from "@/lib/domain/types";
@@ -30,13 +30,15 @@ export function RewardsRow({ session, reload, busy = false }: Props) {
   const toast = useToast();
   const { floor, offline } = useFloor();
   const { run, pending } = useAction();
-  const [adding, setAdding] = useState(false);
-  const [removing, setRemoving] = useState(false);
-  const [replaceName, setReplaceName] = useState<string | null>(null);
+  // Each dialog remembers the member who was on the bill when it opened (null = nobody).
+  const [dialog, setDialog] = useState<RewardsDialog | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const settings = floor?.loyalty ?? null;
   const view = rewardsRow(session, settings);
+  const memberId = session.loyalty?.member.id ?? null;
+  // Another iPad changed the member (or the bill was paid): the dialog closes rather than act on someone else.
+  if (dialog && !rewardsDialogApplies(dialog, session, settings)) setDialog(null);
   if (view.kind === "hidden" || !settings) return null;
 
   const off = busy || pending || offline;
@@ -55,8 +57,8 @@ export function RewardsRow({ session, reload, busy = false }: Props) {
         inline: setError,
         onError: (e) => {
           const name = discountPresentName(e);
-          if (name === null) return false;
-          setReplaceName(name);
+          if (name === null || memberId === null) return false;
+          setDialog({ kind: "replace", memberId, discountName: name });
           return true;
         },
       },
@@ -84,7 +86,7 @@ export function RewardsRow({ session, reload, busy = false }: Props) {
             disabled={off}
             onClick={() => {
               setError(null);
-              setAdding(true);
+              setDialog({ kind: "add", memberId: null });
             }}
             aria-label="Add a loyalty member to this bill"
           >
@@ -95,7 +97,7 @@ export function RewardsRow({ session, reload, busy = false }: Props) {
             disabled={off}
             onClick={() => {
               setError(null);
-              setRemoving(true);
+              if (memberId) setDialog({ kind: "remove", memberId });
             }}
             aria-label={`Remove ${view.memberName} from this bill`}
           >
@@ -115,10 +117,10 @@ export function RewardsRow({ session, reload, busy = false }: Props) {
 
       {error ? <Notice tone="danger">{error}</Notice> : null}
 
-      {adding ? (
+      {dialog?.kind === "add" ? (
         <AddMemberDialog
           sessionId={session.id}
-          onClose={() => setAdding(false)}
+          onClose={() => setDialog(null)}
           onAttached={async (name) => {
             toast.show(`${name} added to the bill`, "success");
             await reload();
@@ -126,13 +128,13 @@ export function RewardsRow({ session, reload, busy = false }: Props) {
         />
       ) : null}
 
-      {removing && view.kind === "member" ? (
+      {dialog?.kind === "remove" && view.kind === "member" ? (
         <ActionDialog
           title={`Take ${view.memberName} off this bill?`}
           description={view.onBill ? `The ${settings.rewardName} comes off too, and goes back to them.` : "This bill won't count as a visit for them."}
           noReason
           submitLabel="Take off"
-          onClose={() => setRemoving(false)}
+          onClose={() => setDialog(null)}
           onSubmit={async () => {
             await api.loyaltyDetach(session.id);
             toast.show(`${view.memberName} taken off the bill`, "success");
@@ -141,13 +143,13 @@ export function RewardsRow({ session, reload, busy = false }: Props) {
         />
       ) : null}
 
-      {replaceName !== null ? (
+      {dialog?.kind === "replace" ? (
         <ActionDialog
-          title={`Replace ${replaceName}?`}
+          title={`Replace ${dialog.discountName}?`}
           description={`The ${settings.rewardName} goes on instead.`}
           noReason
           submitLabel="Replace"
-          onClose={() => setReplaceName(null)}
+          onClose={() => setDialog(null)}
           onSubmit={async () => {
             await api.loyaltyUseReward(session.id, true);
             toast.show(`${settings.rewardName} added`, "success");

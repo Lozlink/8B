@@ -5,6 +5,7 @@ import { ActionDialog } from "@/components/action-dialog";
 import { useToast } from "@/components/toast";
 import { api } from "@/lib/client/api";
 import { clampLoserFrames, resultBody } from "@/lib/client/comps-view";
+import { useScanHandler } from "@/lib/client/use-scan-handler";
 import type { Side } from "@/lib/comps/types";
 import type { CompDTO } from "@/lib/domain/types";
 import { Stepper } from "./stepper";
@@ -36,6 +37,9 @@ export function ResultDialog({ compId, match, change, onClose, onDone }: Props) 
   const [winner, setWinner] = useState<Side | null>(change?.winner ?? null);
   const [loserFrames, setLoserFrames] = useState(() => clampLoserFrames(match.raceTo, change?.loserFrames ?? 0));
   const [withFrames, setWithFrames] = useState(change ? change.loserFrames !== null : true);
+
+  // A barcode scan must not start a counter sale (or add to a bill) behind this.
+  useScanHandler(() => undefined, true);
 
   const nameOf = (s: Side) => (s === "a" ? match.aName : match.bName);
   const unchanged =
