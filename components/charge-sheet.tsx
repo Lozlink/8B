@@ -8,6 +8,7 @@ import { DiscountPanel } from "@/components/discount-panel";
 import { ItemsPanel } from "@/components/items-panel";
 import { RewardsRow } from "@/components/loyalty/rewards-row";
 import { BillDetailsSection } from "@/components/bill-details";
+import { CashChange } from "@/components/cash-change";
 import { CombineButton, CombinedIntoSection, CombinedPanel } from "@/components/combine-panel";
 import { NextBillButton, PartHeader, PartsPanel, SplitButton } from "@/components/split-panel";
 import { ReceiptButton } from "@/components/receipt-button";
@@ -24,6 +25,7 @@ import type { SessionDetailDTO } from "@/lib/domain/types";
 import { formatCents } from "@/lib/pricing";
 import { billOf, billTitle, canContinue, discountBase, groupItems, isEmptyCounterSale, lineLabel } from "@/lib/client/bill-view";
 import { cashDueCents } from "@/lib/domain/bill";
+import { checkTender, tenderBlocksPayment } from "@/lib/client/cash-tender";
 import { checkoutLabel } from "@/lib/client/session-view";
 import { combinedIntoLine } from "@/lib/client/combine-view";
 import { inSplit, nextUnpaidBill, type NextBill } from "@/lib/client/split-view";
@@ -85,6 +87,8 @@ function ChargeSheetBody({
   const [detail, setDetail] = useState<SessionDetailDTO | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [mode, setMode] = useState<"choose" | "cash">("choose");
+  // What the customer handed over in cash, as typed. Only for working out the change: never sent.
+  const [tender, setTender] = useState("");
   const [confirmCard, setConfirmCard] = useState(false);
   const [continuing, setContinuing] = useState(false);
   const [alreadyCard, setAlreadyCard] = useState(false);
@@ -168,6 +172,14 @@ function ChargeSheetBody({
   // of 2.5 s. A card payment closes as before (the Terminal offers its own receipt). Never mid-print;
   // after one is sent, a short moment more. A receipt can always be printed later from the bill.
   const receiptWindow = session?.settledMethod === "cash" && !!floor?.terminalPaired && session.settledCents !== 0;
+  // Change still to hand back on a bill just paid in cash, measured against what was recorded as
+  // taken. Nothing when no amount was typed, or the bill ended up paid some other way.
+  const paidTender =
+    session?.status === "paid" && session.settledMethod === "cash" && session.settledCents !== null && session.settledCents > 0
+      ? checkTender(tender, session.settledCents)
+      : null;
+  const changeGiven = paidTender?.state === "ok" ? { givenCents: paidTender.givenCents, changeCents: paidTender.changeCents } : null;
+  const changeOwed = !!changeGiven && changeGiven.changeCents > 0;
 
   // A split bill. A paid share needs to know what to take payment for next; a bill's own parts say
   // so on the bill itself, and a part reads the bill it came from. `next` is undefined while that
@@ -185,7 +197,8 @@ function ChargeSheetBody({
         : nextUnpaidBill(session, isPart ? parent.bill : session)
       : null;
 
-  const quietPaid = paid && warnings.length === 0 && !alreadyCard && !printing && next === null;
+  // With change to count out, the sheet waits for Done: the figure mustn't vanish mid-count.
+  const quietPaid = paid && warnings.length === 0 && !alreadyCard && !printing && next === null && !changeOwed;
   useEffect(() => {
     if (!quietPaid) return;
     const ms = receiptsSent === 0 && receiptWindow ? 8000 : 2500;
@@ -356,7 +369,12 @@ function ChargeSheetBody({
     }
   };
 
-  const cashLabelCents = bill && cashDueCents(bill.totalCents) !== bill.totalCents ? cashDueCents(bill.totalCents) : null;
+  const cashDue = bill ? cashDueCents(bill.totalCents) : null;
+  const cashLabelCents = bill && cashDue !== bill.totalCents ? cashDue : null;
+  // The change calculator is up while nothing has been handed to Square POS. An amount typed there
+  // that isn't enough (or can't be read) holds Mark paid until it is fixed or cleared.
+  const showChange = cashDue !== null && cashDue > 0 && handoff === "idle";
+  const tenderShort = showChange && tenderBlocksPayment(checkTender(tender, cashDue));
   // A table's bill is "Charge Table 3"; a counter sale or a part has no table, so it goes by its label.
   const title = session ? (session.kind === "table" ? `Charge ${billTitle(session)}` : billTitle(session)) : "Charge";
   const nothingToPay = !!bill && bill.totalCents <= 0;
@@ -455,6 +473,7 @@ function ChargeSheetBody({
                 reload={load}
                 onPrinting={setPrinting}
                 onSent={() => setReceiptsSent((n) => n + 1)}
+                change={changeGiven}
                 extra={next ? <NextBillButton next={next} disabled={pending} onOpen={onOpenBill} /> : null}
               />
               <PartsPanel session={session} disabled={pending} onOpen={onOpenBill} onChanged={load} />
@@ -490,6 +509,7 @@ function ChargeSheetBody({
             />
           ) : mode === "cash" ? (
             <div className="flex flex-col gap-4">
+              {showChange ? <CashChange dueCents={cashDue} value={tender} onChange={setTender} disabled={pending} /> : null}
               {posCash ? (
                 <>
                   {handoff !== "idle" ? (
@@ -519,12 +539,12 @@ function ChargeSheetBody({
                       </Button>
                     </>
                   )}
-                  <Button variant="ghost" disabled={pending || checking || stale} onClick={() => void handleManualCash()}>
+                  <Button variant="ghost" disabled={pending || checking || stale || tenderShort} onClick={() => void handleManualCash()}>
                     Mark paid – cash (drawer won&apos;t open)
                   </Button>
                 </>
               ) : (
-                <Button variant="primary" size="lg" disabled={pending || stale} onClick={() => void handleCash()}>
+                <Button variant="primary" size="lg" disabled={pending || stale || tenderShort} onClick={() => void handleCash()}>
                   {pending ? "Saving…" : "Mark paid – cash"}
                 </Button>
               )}
@@ -765,6 +785,7 @@ function PaidPanel({
   reload,
   onPrinting,
   onSent,
+  change,
   extra,
 }: {
   detail: SessionDetailDTO;
@@ -772,6 +793,8 @@ function PaidPanel({
   reload: () => Promise<void>;
   onPrinting: (busy: boolean) => void;
   onSent: () => void;
+  /** Cash only, when staff entered what was handed over: that amount and the change on it. */
+  change: { givenCents: number; changeCents: number } | null;
   /** Shown above Done: on a split bill, the way on to the next share. */
   extra?: ReactNode;
 }) {
@@ -802,6 +825,15 @@ function PaidPanel({
         <p className="text-lg text-muted">
           Cash taken <span className="tabular-nums">{formatCents(s.settledCents)}</span>
         </p>
+      ) : null}
+      {change && change.changeCents > 0 ? (
+        <div role="status" className="rounded-2xl border border-line bg-bg p-4">
+          <p className="text-lg font-semibold text-muted">Change to give</p>
+          <p className="text-5xl font-bold tabular-nums text-brand">{formatCents(change.changeCents)}</p>
+          <p className="mt-1 text-base text-muted">
+            From <span className="tabular-nums">{formatCents(change.givenCents)}</span> handed over
+          </p>
+        </div>
       ) : null}
       {s.settledMethod === "cash" && s.squareCash?.state === "failed" ? (
         <Notice tone="warn">Not in Square yet. A manager can retry in Admin → Items.</Notice>

@@ -159,6 +159,7 @@ Rebuild only when something in `ios/` or `capacitor.config.ts` changes. `ios/App
 - **Cash:**
   1. Ring "Table hire" at the shown amount as Cash in Square POS. The drawer pops.
   2. Tap **Mark paid – cash**. The app never sends cash to the Terminal.
+  - **Change.** On the cash screen, tap what the customer handed over (Exact, or the next notes up) or type it, and the change shows. It stays on the Paid screen until Done. It's optional and stays on the iPad: the bill is recorded at what was due, so the drawer figures don't depend on it. An amount that doesn't cover the bill holds Mark paid until it's fixed or cleared.
 - **Card taken some other way** (e.g. the Stand reader): tap **Mark paid – card** and confirm it shows as approved in Square.
 - **Conflicts are flagged, never hidden.** Two examples:
   - A card payment that completes after a cash mark-paid is recorded as a payment conflict.
